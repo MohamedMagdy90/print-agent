@@ -1,0 +1,288 @@
+'use strict';
+/**
+ * Status page at http://localhost:2182/ - offline, no external assets. Printer health, test print,
+ * per-printer mode/paper/darkness, LAN printers, cash-drawer sites, recent jobs, logs, restart.
+ */
+
+function renderStatusPage(meta) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${meta.product}</title>
+<style>
+:root{
+  --paper:#f3efe4; --card:#fbf9f3; --ink:#17160f; --muted:#6d685a; --rule:#dcd5c3; --rule2:#e9e3d4;
+  --ok:#2e7a4c; --ok-bg:#e3efe5; --bad:#b4361f; --bad-bg:#f6e2dc; --warn:#a2650c; --warn-bg:#f5ead2; --accent:#c2410c;
+  --display:"Bahnschrift","DIN Alternate","Segoe UI",system-ui,sans-serif;
+  --body:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+  --mono:"Cascadia Mono","Cascadia Code",Consolas,"SF Mono",monospace;
+}
+*{box-sizing:border-box}
+html{background:var(--paper)}
+body{margin:0;color:var(--ink);font:14px/1.45 var(--body);background-image:radial-gradient(rgba(23,22,15,.035) 1px,transparent 1px);background-size:4px 4px}
+.wrap{max-width:1180px;margin:0 auto;padding:28px 22px 60px}
+header{display:flex;flex-wrap:wrap;align-items:flex-end;gap:18px 28px;border-bottom:2px solid var(--ink);padding-bottom:16px}
+.brand{flex:1 1 320px}
+.brand small{font:600 11px/1 var(--mono);letter-spacing:.18em;text-transform:uppercase;color:var(--muted)}
+h1{margin:6px 0 0;font:600 34px/1 var(--display);letter-spacing:-.01em}
+h1 span{color:var(--accent)}
+.overall{display:flex;align-items:center;gap:10px;padding:10px 14px;border:1.5px solid var(--ink);background:var(--card);font:600 13px/1 var(--display);letter-spacing:.04em;text-transform:uppercase}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--muted);flex:none}
+.dot.ok{background:var(--ok);box-shadow:0 0 0 3px var(--ok-bg)}
+.dot.bad{background:var(--bad);box-shadow:0 0 0 3px var(--bad-bg);animation:pulse 1.4s infinite}
+.dot.warn{background:var(--warn);box-shadow:0 0 0 3px var(--warn-bg)}
+@keyframes pulse{50%{opacity:.35}}
+.facts{display:flex;gap:22px;font:12px/1.3 var(--mono);color:var(--muted)}
+.facts b{display:block;color:var(--ink);font-weight:600;font-size:13px}
+section{margin-top:34px}
+.sec-h{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:12px}
+h2{margin:0;font:600 13px/1 var(--display);letter-spacing:.2em;text-transform:uppercase}
+h2 em{font-style:normal;color:var(--muted);letter-spacing:.06em;margin-left:8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:16px}
+.ticket{position:relative;background:var(--card);border:1px solid var(--rule);padding:16px 16px 14px;box-shadow:0 8px 18px -14px rgba(23,22,15,.35);animation:feed .35s ease both}
+.ticket:before{content:"";position:absolute;left:-1px;right:-1px;top:-7px;height:7px;background:linear-gradient(-45deg,var(--card) 4px,transparent 0) 0 0/10px 7px repeat-x,linear-gradient(45deg,var(--card) 4px,transparent 0) 0 0/10px 7px repeat-x}
+.ticket.down{border-color:#e3b9ad}
+.ticket.down .t-name{color:var(--bad)}
+@keyframes feed{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none}}
+.t-top{display:flex;gap:10px;align-items:flex-start}
+.t-name{font:600 18px/1.15 var(--display);word-break:break-word;flex:1}
+.badge{display:inline-flex;align-items:center;gap:6px;font:600 10.5px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;padding:5px 7px;border:1px solid var(--rule);background:#fff;color:var(--muted);white-space:nowrap}
+.badge.ok{color:var(--ok);border-color:#bcd8c4;background:var(--ok-bg)}
+.badge.bad{color:var(--bad);border-color:#e6b8ab;background:var(--bad-bg)}
+.badge.warn{color:var(--warn);border-color:#e6cf9f;background:var(--warn-bg)}
+.meta{margin:10px 0 12px;font:12px/1.55 var(--mono);color:var(--muted);border-top:1px dashed var(--rule);border-bottom:1px dashed var(--rule);padding:8px 0}
+.meta div{display:flex;justify-content:space-between;gap:10px}
+.meta span:last-child{color:var(--ink);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:64%}
+.err{margin:-4px 0 12px;padding:8px 10px;background:var(--bad-bg);color:var(--bad);font:12px/1.4 var(--mono);border-left:3px solid var(--bad)}
+.controls{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+label.f{display:flex;flex-direction:column;gap:4px;font:600 10px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+select,input{font:13px/1.2 var(--body);color:var(--ink);background:#fff;border:1px solid var(--rule);padding:7px 8px;border-radius:0;width:100%}
+select:focus,input:focus{outline:2px solid var(--ink);outline-offset:-1px}
+.actions{display:flex;gap:8px;margin-top:12px;align-items:center}
+button{font:600 12px/1 var(--display);letter-spacing:.08em;text-transform:uppercase;cursor:pointer;border:1.5px solid var(--ink);background:var(--ink);color:var(--card);padding:10px 14px;border-radius:0;transition:transform .08s ease,background .15s}
+button:hover{background:var(--accent);border-color:var(--accent)}
+button:active{transform:translateY(1px)}
+button.ghost{background:transparent;color:var(--ink)}
+button.ghost:hover{background:var(--ink);color:var(--card);border-color:var(--ink)}
+button[disabled]{opacity:.5;cursor:wait}
+.stat{margin-left:auto;font:11px/1.3 var(--mono);color:var(--muted);text-align:right}
+.panel{background:var(--card);border:1px solid var(--rule);padding:14px 16px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end}
+.row label.f{flex:1 1 150px}
+table{width:100%;border-collapse:collapse;font:12.5px/1.35 var(--mono)}
+th{text-align:left;font:600 10px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--muted);padding:8px;border-bottom:1.5px solid var(--ink)}
+td{padding:7px 8px;border-bottom:1px solid var(--rule2);vertical-align:top}
+td.r{text-align:right}
+.ok-t{color:var(--ok)} .bad-t{color:var(--bad)} .muted{color:var(--muted)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.list{margin:0;padding:0;list-style:none}
+.list li{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:7px 0;border-bottom:1px dashed var(--rule);font:12.5px/1.3 var(--mono)}
+.list li:last-child{border-bottom:0}
+.x{background:transparent;color:var(--muted);border:0;padding:4px 6px;font:600 12px var(--mono)}
+.x:hover{background:transparent;color:var(--bad)}
+pre.logs{margin:0;max-height:340px;overflow:auto;background:#1c1b16;color:#e9e4d6;padding:14px;font:11.5px/1.5 var(--mono);white-space:pre-wrap;word-break:break-word}
+pre.logs .e{color:#ff9b80} pre.logs .w{color:#f3c76b}
+details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12em;text-transform:uppercase;padding:6px 0}
+.toast{position:fixed;right:18px;bottom:18px;max-width:380px;background:var(--ink);color:var(--card);padding:12px 14px;font:13px/1.35 var(--body);transform:translateY(140%);transition:transform .25s ease;border-left:4px solid var(--accent);z-index:9}
+.toast.show{transform:none}
+.empty{padding:26px;border:1.5px dashed var(--rule);text-align:center;color:var(--muted);font:13px/1.5 var(--mono)}
+.hint{font:12px/1.5 var(--body);color:var(--muted);margin:8px 0 0}
+@media (max-width:760px){.two{grid-template-columns:1fr}.controls{grid-template-columns:1fr 1fr}.facts{flex-wrap:wrap}h1{font-size:28px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand"><small>Local print service · port <span id="port">2182</span></small><h1>Softwari <span>Print Agent</span></h1></div>
+    <div class="facts">
+      <div>Version<b id="ver">${meta.version}</b></div>
+      <div>Running for<b id="uptime">-</b></div>
+      <div>Renderer<b id="rend">-</b></div>
+      <div>Self-heals<b id="heals">0</b></div>
+    </div>
+    <div class="overall"><span class="dot" id="odot"></span><span id="otext">Connecting…</span></div>
+  </header>
+
+  <section>
+    <div class="sec-h"><h2>Printers<em id="pcount"></em></h2><button class="ghost" data-act="refresh">Re-scan printers</button></div>
+    <div class="grid" id="printers"><div class="empty">Looking for printers…</div></div>
+  </section>
+
+  <section class="two">
+    <div>
+      <div class="sec-h"><h2>Network printer<em>no Windows driver needed</em></h2></div>
+      <div class="panel">
+        <div class="row">
+          <label class="f">Name used in POS<input id="np-name" placeholder="Kitchen"></label>
+          <label class="f">IP address<input id="np-ip" placeholder="192.168.1.50"></label>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <label class="f">Port<input id="np-port" value="9100"></label>
+          <label class="f">Paper<select id="np-paper"><option value="80">80 mm</option><option value="58">58 mm</option></select></label>
+          <button data-act="add-net">Add</button>
+        </div>
+        <p class="hint">Network printers installed in Windows are found automatically. Use this only for LAN ESC/POS printers not installed on this PC.</p>
+      </div>
+    </div>
+    <div>
+      <div class="sec-h"><h2>Cash drawer<em>sites allowed to open it</em></h2></div>
+      <div class="panel">
+        <ul class="list" id="origins"></ul>
+        <div id="blocked"></div>
+        <div class="row" style="margin-top:10px">
+          <label class="f">Add site<input id="origin-new" placeholder="https://yourname.softwari.com"></label>
+          <button class="ghost" data-act="add-origin">Allow</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-h"><h2>Recent jobs</h2><span class="muted" style="font:12px var(--mono)" id="jobsum"></span></div>
+    <div class="panel" style="padding:4px 10px 8px;overflow:auto">
+      <table><thead><tr><th>Time</th><th>Printer</th><th>Document</th><th>Result</th><th>Route</th><th class="r">ms</th></tr></thead><tbody id="jobs"></tbody></table>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-h"><h2>System</h2><button class="ghost" data-act="restart">Restart agent</button></div>
+    <div class="panel">
+      <div class="meta" style="margin:0;border-top:0" id="sys"></div>
+      <details style="margin-top:10px"><summary>Logs</summary><pre class="logs" id="logs"></pre></details>
+    </div>
+  </section>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+(function(){
+  var $ = function(id){ return document.getElementById(id); };
+  var busy = {}, editing = false;
+  function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  function toast(msg){ var t=$('toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(t._h); t._h=setTimeout(function(){t.classList.remove('show');},3800); }
+  function api(path, body){
+    return fetch('/api/' + path, { method: body ? 'POST' : 'GET', headers: { 'Content-Type':'application/json', 'X-Agent-Admin':'1' }, body: body ? JSON.stringify(body) : undefined })
+      .then(function(r){ return r.json().then(function(j){ if(!r.ok || j.ok === false) throw new Error(j.message || ('HTTP '+r.status)); return j; }); });
+  }
+  function dur(ms){ var s=Math.floor((ms||0)/1000), d=Math.floor(s/86400), h=Math.floor(s%86400/3600), m=Math.floor(s%3600/60);
+    return d ? d+'d '+h+'h' : h ? h+'h '+m+'m' : m ? m+'m '+(s%60)+'s' : s+'s'; }
+  function time(t){ return new Date(t).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'}); }
+  function opt(v, cur, label){ return '<option value="'+esc(v)+'"'+(String(cur)===String(v)?' selected':'')+'>'+esc(label)+'</option>'; }
+  function conn(p){
+    if (p.source === 'network') return '<span class="badge">LAN '+esc(p.ip)+'</span>';
+    if (p.ip) return '<span class="badge">Network '+esc(p.ip)+'</span>';
+    if (/^usb/i.test(p.port)) return '<span class="badge">USB</span>';
+    if (p.shared || /^\\\\\\\\/.test(p.name)) return '<span class="badge">Shared</span>';
+    return '<span class="badge">'+esc(p.port || 'Local')+'</span>';
+  }
+  function health(p){
+    if (p.lane && p.lane.down) return '<span class="badge bad"><span class="dot bad"></span>Offline</span>';
+    if (p.down) return '<span class="badge bad"><span class="dot bad"></span>'+esc(p.statusText||'Offline')+'</span>';
+    if (p.lane && p.lane.busy) return '<span class="badge warn"><span class="dot warn"></span>Printing</span>';
+    return '<span class="badge ok"><span class="dot ok"></span>Ready</span>';
+  }
+  function renderPrinters(s){
+    var list = s.printers || [];
+    $('pcount').textContent = list.length ? list.length + ' found' : '';
+    if (!list.length){ $('printers').innerHTML = '<div class="empty">No printers found on this PC.<br>Install the printer in Windows, or add a network printer below.</div>'; return; }
+    $('printers').innerHTML = list.map(function(p){
+      var st = (p.lane && p.lane.stats) || {};
+      var err = (p.lane && p.lane.down && p.lane.downReason) ? p.lane.downReason : '';
+      var route = p.profile.mode==='escpos' ? (p.profile.ip ? 'direct '+p.profile.ip+':'+p.profile.tcpPort : 'Windows queue (raw)') : 'Windows driver';
+      return '<div class="ticket'+((p.lane&&p.lane.down)||p.down?' down':'')+'" data-name="'+esc(p.name)+'">'+
+        '<div class="t-top"><div class="t-name">'+esc(p.name)+(p.isDefault?' <span class="badge">default</span>':'')+'</div>'+health(p)+'</div>'+
+        '<div class="meta">'+
+          '<div><span>Connection</span><span>'+conn(p)+'</span></div>'+
+          '<div><span>Driver</span><span title="'+esc(p.driver)+'">'+esc(p.driver||'-')+'</span></div>'+
+          '<div><span>Printing as</span><span title="'+esc(p.profile.why)+'">'+(p.profile.mode==='escpos'?'Fast (ESC/POS)':'Windows driver')+' · '+p.profile.paperMm+' mm</span></div>'+
+          '<div><span>Route</span><span>'+esc(route)+'</span></div>'+
+        '</div>'+
+        (err ? '<div class="err">'+esc(err)+'</div>' : (st.lastError && !st.lastOkAt ? '<div class="err">'+esc(st.lastError)+'</div>' : ''))+
+        '<div class="controls">'+
+          '<label class="f">Mode<select data-k="mode">'+opt('auto',p.profile.setting,'Auto')+opt('escpos',p.profile.setting,'Fast ESC/POS')+opt('driver',p.profile.setting,'Windows driver')+'</select></label>'+
+          '<label class="f">Paper<select data-k="paperMm">'+opt(0,p.settings.paperMm,'Auto')+opt(80,p.settings.paperMm,'80 mm')+opt(58,p.settings.paperMm,'58 mm')+'</select></label>'+
+          '<label class="f">Darkness<select data-k="darkness">'+opt('light',p.settings.darkness,'Light')+opt('normal',p.settings.darkness,'Normal')+opt('dark',p.settings.darkness,'Dark')+'</select></label>'+
+        '</div>'+
+        '<div class="actions"><button data-act="test">Test print</button>'+(p.source==='network'?'<button class="ghost" data-act="remove-net">Remove</button>':'')+
+          '<div class="stat">'+(st.ok||0)+' printed · '+(st.failed||0)+' failed<br>'+(st.lastMs?('last '+st.lastMs+' ms'):'no jobs yet')+'</div></div>'+
+      '</div>';
+    }).join('');
+  }
+  function renderOrigins(s){
+    $('origins').innerHTML = (s.drawerOrigins||[]).map(function(o){ return '<li><span>'+esc(o)+'</span><button class="x" data-act="rm-origin" data-origin="'+esc(o)+'">remove</button></li>'; }).join('') || '<li class="muted">No sites allowed</li>';
+    var b = s.blockedOrigins || [];
+    $('blocked').innerHTML = b.length ? '<p class="hint" style="color:var(--bad)">Blocked attempts:</p><ul class="list">'+b.map(function(x){
+      return '<li><span>'+esc(x.origin)+' <span class="muted">×'+x.count+'</span></span><button class="ghost" data-act="allow-origin" data-origin="'+esc(x.origin)+'">Allow</button></li>'; }).join('')+'</ul>' : '';
+  }
+  function renderJobs(s){
+    var jobs = s.recentJobs || [], ok = jobs.filter(function(j){return j.ok;}).length;
+    $('jobsum').textContent = jobs.length ? ok + ' / ' + jobs.length + ' succeeded' : '';
+    $('jobs').innerHTML = jobs.slice(0, 60).map(function(j){
+      return '<tr><td>'+time(j.at)+'</td><td>'+esc(j.printer)+'</td><td>'+esc(j.doc||j.kind)+'</td><td class="'+(j.ok?'ok-t':'bad-t')+'">'+(j.ok?'printed':esc(j.reason+(j.message?': '+j.message:'')))+'</td><td class="muted">'+esc(j.route||'')+'</td><td class="r">'+(j.ms||'')+'</td></tr>';
+    }).join('') || '<tr><td colspan="6" class="muted">No jobs yet. Use "Test print" on a printer.</td></tr>';
+  }
+  function renderSys(s){
+    var a=s.agent, r=s.renderer||{}, sup=s.supervisor||{};
+    var rows = [
+      ['Data folder', a.dataDir], ['Agent process', 'pid '+a.pid+' · '+a.memoryMb+' MB'],
+      ['Renderer', (r.state||'-')+(r.readyInfo&&r.readyInfo.version?' · '+r.readyInfo.version:'')+(r.lastError&&r.state!=='ready'?' · '+r.lastError:'')],
+      ['Renderer recoveries', (r.crashes||0)+' crashes · '+(r.timeouts||0)+' timeouts'],
+      ['Printer drivers isolated', ((s.spooler&&s.spooler.printers)||[]).length+' worker(s)'],
+      ['Supervisor', sup.pid ? ('pid '+sup.pid+' · agent restarts: '+(sup.restarts||0)) : 'not running (development mode)']
+    ];
+    $('sys').innerHTML = rows.map(function(x){ return '<div><span>'+esc(x[0])+'</span><span title="'+esc(x[1])+'">'+esc(x[1])+'</span></div>'; }).join('');
+    var el=$('logs'), atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 20;
+    el.innerHTML = (s.logs||[]).slice(-200).map(function(l){ var c = l.level==='ERROR'?'e':l.level==='WARN'?'w':''; return '<span class="'+c+'">'+time(l.at)+' '+esc(l.text)+'</span>'; }).join('\\n');
+    if (atBottom) el.scrollTop = el.scrollHeight;
+  }
+  function renderTop(s){
+    $('port').textContent = s.agent.port; $('ver').textContent = s.agent.version; $('uptime').textContent = dur(s.agent.uptimeMs);
+    var r = s.renderer || {};
+    $('rend').textContent = r.state === 'ready' ? 'Ready' : r.state === 'starting' ? 'Starting' : (r.lastError ? 'Problem' : 'Idle');
+    var spoolHeals = s.spooler ? (s.spooler.printers||[]).reduce(function(n,w){return n+w.crashes+w.timeouts;},0) : 0;
+    $('heals').textContent = String((r.crashes||0)+(r.timeouts||0)+((s.supervisor&&s.supervisor.restarts)||0)+spoolHeals);
+    var down = (s.printers||[]).filter(function(p){ return (p.lane&&p.lane.down)||p.down; });
+    var dot=$('odot'), txt=$('otext');
+    if (r.lastError && r.state !== 'ready' && r.starts > 1) { dot.className='dot bad'; txt.textContent='Renderer problem'; }
+    else if (down.length) { dot.className='dot bad'; txt.textContent = down.length+' printer'+(down.length>1?'s':'')+' offline'; }
+    else if (!(s.printers||[]).length) { dot.className='dot warn'; txt.textContent='No printers'; }
+    else { dot.className='dot ok'; txt.textContent='All printers ready'; }
+  }
+  function load(){
+    if (editing) return;
+    api('status').then(function(s){ renderTop(s); renderPrinters(s); renderOrigins(s); renderJobs(s); renderSys(s); })
+      .catch(function(){ $('odot').className='dot bad'; $('otext').textContent='Agent not responding'; });
+  }
+  document.addEventListener('focusin', function(e){ if (e.target.matches('input')) editing = true; });
+  document.addEventListener('focusout', function(e){ if (e.target.matches('input')) editing = false; });
+  document.addEventListener('change', function(e){
+    var sel = e.target.closest('select[data-k]'); if (!sel) return;
+    var card = sel.closest('[data-name]'), patch = {};
+    patch[sel.dataset.k] = sel.dataset.k === 'paperMm' ? Number(sel.value) : sel.value;
+    api('printer', { name: card.dataset.name, patch: patch }).then(function(){ toast('Saved for ' + card.dataset.name); load(); }).catch(function(err){ toast(err.message); });
+  });
+  document.addEventListener('click', function(e){
+    var b = e.target.closest('button[data-act]'); if (!b) return;
+    var act = b.dataset.act, card = b.closest('[data-name]'), name = card && card.dataset.name, key = act + (name || '');
+    if (busy[key]) return; busy[key] = true; b.disabled = true;
+    var done = function(){ busy[key] = false; b.disabled = false; load(); }, p;
+    if (act === 'test') p = api('test', { name: name }).then(function(r){ toast(r.result && r.result.ok ? 'Test page sent to '+name+' ('+(r.result.ms||0)+' ms)' : 'Test failed: '+((r.result&&r.result.message)||'unknown')); });
+    else if (act === 'refresh') p = api('refresh', {}).then(function(){ toast('Printer list refreshed'); });
+    else if (act === 'restart') { if (!confirm('Restart the print agent now? Printing pauses for a few seconds.')) { done(); return; } p = api('restart', {}).then(function(){ toast('Restarting…'); }); }
+    else if (act === 'add-net') p = api('network-printer', { action:'add', name:$('np-name').value, ip:$('np-ip').value, port:Number($('np-port').value)||9100, paperMm:Number($('np-paper').value) }).then(function(){ toast('Network printer added'); $('np-name').value=''; $('np-ip').value=''; });
+    else if (act === 'remove-net') p = api('network-printer', { action:'remove', name:name }).then(function(){ toast('Removed'); });
+    else if (act === 'add-origin') p = api('drawer-origin', { action:'add', origin:$('origin-new').value }).then(function(){ toast('Site allowed'); $('origin-new').value=''; });
+    else if (act === 'allow-origin') p = api('drawer-origin', { action:'add', origin:b.dataset.origin }).then(function(){ toast('Site allowed'); });
+    else if (act === 'rm-origin') p = api('drawer-origin', { action:'remove', origin:b.dataset.origin }).then(function(){ toast('Site removed'); });
+    else { done(); return; }
+    p.catch(function(err){ toast(err.message); }).then(done);
+  });
+  load(); setInterval(load, 2000);
+})();
+</script>
+</body>
+</html>`;
+}
+
+module.exports = { renderStatusPage };

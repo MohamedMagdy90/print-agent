@@ -1,0 +1,20 @@
+{
+  "name": "softwari-print-agent",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Softwari local print agent for Windows: per-printer queues, crash isolation, self-healing supervisor.",
+  "main": "src/main.js",
+  "license": "UNLICENSED",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node src/main.js",
+    "agent": "node src/main.js --role=agent",
+    "fake-printer": "node test/fake-printer.js",
+    "test:smoke": "node test/smoke.js"
+  },
+  "dependencies": {
+    "koffi": "2.16.4",
+    "pngjs": "7.0.0",
+    "puppeteer-core": "24.43.1"
+  }
+}
