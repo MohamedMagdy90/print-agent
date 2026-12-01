@@ -90,6 +90,16 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
 .toast.show{transform:none}
 .empty{padding:26px;border:1.5px dashed var(--rule);text-align:center;color:var(--muted);font:13px/1.5 var(--mono)}
 .hint{font:12px/1.5 var(--body);color:var(--muted);margin:8px 0 0}
+.site{padding:12px 0 14px;border-bottom:1px dashed var(--rule)}
+.site:first-child{padding-top:2px}
+.site:last-child{border-bottom:0;padding-bottom:2px}
+.v-h{display:flex;gap:10px;align-items:center;font:600 16px/1.25 var(--display)}
+.v-host{margin-left:auto;font:12px/1 var(--mono);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:45%}
+.v-sub{margin:5px 0 0 20px;font:13px/1.45 var(--body);color:var(--muted)}
+.site .meta{margin:10px 0 0 20px}
+ol.steps{margin:10px 0 0 20px;padding-left:18px;font:13px/1.55 var(--body)}
+ol.steps li{margin:4px 0}
+ol.steps b{font-weight:600}
 @media (max-width:760px){.two{grid-template-columns:1fr}.controls{grid-template-columns:1fr 1fr}.facts{flex-wrap:wrap}h1{font-size:28px}}
 </style>
 </head>
@@ -109,6 +119,11 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
   <section>
     <div class="sec-h"><h2>Printers<em id="pcount"></em></h2><button class="ghost" data-act="refresh">Re-scan printers</button></div>
     <div class="grid intro" id="printers"><div class="empty">Looking for printers…</div></div>
+  </section>
+
+  <section>
+    <div class="sec-h"><h2>POS connection<em>phone and tablet orders print through this PC</em></h2></div>
+    <div class="panel" id="pos"><span class="muted">Checking…</span></div>
   </section>
 
   <section class="two">
@@ -224,6 +239,54 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
     setHtml('blocked', b.length ? '<p class="hint" style="color:var(--bad)">Blocked attempts:</p><ul class="list">'+b.map(function(x){
       return '<li><span>'+esc(x.origin)+' <span class="muted">×'+x.count+'</span></span><button class="ghost" data-act="allow-origin" data-origin="'+esc(x.origin)+'">Allow</button></li>'; }).join('')+'</ul>' : '');
   }
+  // The POS polls GET /getPrinters every 60 s only while this PC is its print station (tabs in the
+  // background can stretch that to ~2 min), so a recent poll = "phones' orders reach this PC".
+  var STATION_MS = 150000;
+  // 10 s steps: the panel only redraws when the text really changes (no swallowed clicks).
+  function ago(now, t){ if (!t) return 'never'; var ms = Math.max(0, now - t); return ms < 10000 ? 'just now' : dur(Math.floor(ms / 10000) * 10000) + ' ago'; }
+  function host(o){ return String(o || '').replace(/^https?:\\/\\//, ''); }
+  function steps(items){ return '<ol class="steps">' + items.map(function(x){ return '<li>'+x+'</li>'; }).join('') + '</ol>'; }
+  function verdict(kind, title, sub, siteHost){
+    return '<div class="v-h"><span class="dot '+kind+'"></span><span>'+esc(title)+'</span>'+(siteHost?'<span class="v-host" title="'+esc(siteHost)+'">'+esc(siteHost)+'</span>':'')+'</div>'+
+      (sub ? '<p class="v-sub">'+esc(sub)+'</p>' : '');
+  }
+  var LNA_STEP = 'If the POS is open but nothing appears here, the browser is blocking it from reaching this agent: click the icon to the <b>left of the address bar</b> → <b>Site settings</b> → set <b>Local network access</b> to <b>Allow</b>, then reload the POS page. If a pop-up asks to access devices or apps on this device or your local network, click <b>Allow</b>.';
+  function renderPos(s){
+    var now = s.now || Date.now(), list = s.sites || [];
+    if (!list.length) {
+      setHtml('pos', '<div class="site">' + verdict('bad', 'No POS has contacted this agent yet', 'Until it does, phone and tablet orders cannot print on this PC ("No print station is online").') + steps([
+        'Open the POS in <b>Chrome</b> or <b>Edge</b> on this PC and sign in (not in an incognito/InPrivate window).',
+        LNA_STEP
+      ]) + '</div>');
+      return;
+    }
+    setHtml('pos', list.map(function(x){
+      var h = host(x.origin), station = x.list && now - x.list < STATION_MS, out;
+      if (station) {
+        out = verdict('ok', 'Print station: online', 'This PC receives the phone and tablet orders of this POS. Keep the POS open (it can be minimized).', h);
+      } else if (x.lists > 1) {
+        out = verdict('bad', 'Print station stopped checking in', 'Last check-in ' + ago(now, x.list) + '. The POS tab was closed, put to sleep by the browser, or lost its internet connection.', h) + steps([
+          'Open the POS again on this PC and keep it open (minimized is fine).',
+          'Stop the browser putting it to sleep: Chrome → <b>Settings → Performance → Always keep these sites active</b> → add <b>' + esc(h) + '</b>. Edge → <b>Settings → System and performance → Never put these sites to sleep</b>.'
+        ]);
+      } else {
+        out = verdict('warn', 'POS reaches the agent, but this PC is not its print station', 'Receipts printed on this PC work, but phone and tablet orders go to another device or nowhere.', h) + steps([
+          'In the POS on this PC: <b>Settings → Print Settings → This device → Main POS PC</b>.',
+          'Sign in on the phone with the <b>same branch and POS register</b> as this PC.',
+          'Then reload the POS page on this PC. This line turns green within a minute.'
+        ]);
+      }
+      var rows = [
+        ['Last contact', ago(now, x.lastAt)],
+        ['Print station check-in', x.list ? ago(now, x.list) : 'never'],
+        ['Tickets sent from this site', String(x.prints || 0) + (x.print ? ' · last ' + ago(now, x.print) : '')],
+        ['Cash drawer', x.drawerAllowed ? 'allowed' : 'not allowed for this site']
+      ];
+      return '<div class="site">' + out + '<div class="meta">' + rows.map(function(r){ return '<div><span>'+esc(r[0])+'</span><span>'+esc(r[1])+'</span></div>'; }).join('') + '</div>' +
+        (x.drawerAllowed ? '' : '<div class="actions" style="margin-left:20px"><button class="ghost" data-act="allow-origin" data-origin="'+esc(x.origin)+'">Allow cash drawer for this site</button></div>') +
+        '</div>';
+    }).join(''));
+  }
   function renderJobs(s){
     var jobs = s.recentJobs || [], ok = jobs.filter(function(j){return j.ok;}).length;
     $('jobsum').textContent = jobs.length ? ok + ' / ' + jobs.length + ' succeeded' : '';
@@ -273,7 +336,7 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
   }
   function load(){
     if (editing) return;
-    api('status').then(function(s){ renderTop(s); renderPrinters(s); renderOrigins(s); renderJobs(s); renderSys(s); })
+    api('status').then(function(s){ renderTop(s); renderPrinters(s); renderPos(s); renderOrigins(s); renderJobs(s); renderSys(s); })
       .catch(function(){ $('odot').className='dot bad'; $('otext').textContent='Agent not responding'; });
   }
   document.addEventListener('focusin', function(e){ if (e.target.matches('input')) editing = true; });

@@ -1,6 +1,6 @@
 {
   "name": "softwari-print-agent",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "private": true,
   "description": "Softwari local print agent for Windows: per-printer queues, crash isolation, self-healing supervisor.",
   "main": "src/main.js",

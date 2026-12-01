@@ -20,11 +20,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Skip if this version was already published
+        id: exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${GITHUB_REF_NAME} already exists - nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/setup-node@v4
+        if: steps.exists.outputs.skip != 'true'
         with:
           node-version: '22.14.0'
 
       - name: Tag must match package.json version
+        if: steps.exists.outputs.skip != 'true'
         run: |
           VERSION="$(node -p "require('./package.json').version")"
           if [ "v${VERSION}" != "${GITHUB_REF_NAME}" ]; then
@@ -34,6 +46,7 @@ jobs:
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
 
       - name: Check signing key is configured
+        if: steps.exists.outputs.skip != 'true'
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
@@ -43,9 +56,11 @@ jobs:
           fi
 
       - name: Build Windows installer
+        if: steps.exists.outputs.skip != 'true'
         run: node build/build-win.js --target=win-x64 --out=dist
 
       - name: Sign update manifest
+        if: steps.exists.outputs.skip != 'true'
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
@@ -53,6 +68,7 @@ jobs:
             --file="windows-x64=dist/SoftwariPrintAgentSetup.exe=https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/SoftwariPrintAgentSetup.exe"
 
       - name: Publish release
+        if: steps.exists.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

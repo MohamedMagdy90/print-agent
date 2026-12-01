@@ -135,11 +135,27 @@ function pack(app) {
 
 /* ------------------------------------------------------------ 4. runtime */
 
+/** fetch with 3 attempts: build machines and CI runners have network hiccups. */
+async function fetchRetry(url) {
+  let last;
+  for (let i = 1; i <= 3; i += 1) {
+    try {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error(`HTTP ${r.status}: ${url}`);
+      return r;
+    } catch (error) {
+      last = error;
+      log(`download attempt ${i} failed (${error.message}); retrying`);
+      await new Promise((res) => setTimeout(res, 3000 * i));
+    }
+  }
+  throw last;
+}
+
 async function download(url, dest) {
   if (fs.existsSync(dest)) return dest;
   log(`downloading ${url}`);
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`download failed ${r.status}: ${url}`);
+  const r = await fetchRetry(url);
   fs.writeFileSync(`${dest}.part`, Buffer.from(await r.arrayBuffer()));
   fs.renameSync(`${dest}.part`, dest);
   return dest;
@@ -154,7 +170,7 @@ async function runtime() {
   const name = `node-v${NODE_VERSION}-${TARGET}`;
   const base = `https://nodejs.org/dist/v${NODE_VERSION}`;
   const zip = await download(`${base}/${name}.zip`, path.join(CACHE, `${name}.zip`));
-  const sums = await (await fetch(`${base}/SHASUMS256.txt`)).text();
+  const sums = await (await fetchRetry(`${base}/SHASUMS256.txt`)).text();
   const want = (sums.split('\n').find((l) => l.endsWith(`  ${name}.zip`)) || '').split(' ')[0];
   const got = crypto.createHash('sha256').update(fs.readFileSync(zip)).digest('hex');
   if (!want || want !== got) {

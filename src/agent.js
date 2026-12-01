@@ -14,7 +14,7 @@ const { PrinterRegistry } = require('./printers');
 const { LaneManager } = require('./lanes');
 const { Renderer, Executor } = require('./printJob');
 const { HealthMonitor } = require('./health');
-const { createHttpServer, statusFor, HttpError } = require('./http');
+const { createHttpServer, statusFor, HttpError, originMatches } = require('./http');
 
 const EXIT_RESTART = 75;
 const UPDATER_TASK = 'Softwari Print Agent Updater';
@@ -79,6 +79,8 @@ function run() {
 
   const recentJobs = [];
   const blocked = new Map();
+  /** POS websites that reached this agent (origin -> last contact per kind). Max 20, newest kept. */
+  const sites = new Map();
   const drawerRequests = new Map(); // request_id -> { at, promise }
   let lastJobAt = 0;
   let jobSeq = 0;
@@ -307,6 +309,24 @@ function run() {
       blocked.set(origin, b);
       log.warn(`cash drawer request from ${origin} blocked (not in allowed sites)`);
     },
+    noteSite: (origin, kind) => {
+      const key = String(origin).slice(0, 200);
+      let s = sites.get(key);
+      if (!s) {
+        if (sites.size >= 20) {
+          const oldest = [...sites.values()].sort((a, b) => a.lastAt - b.lastAt)[0];
+          sites.delete(oldest.origin);
+        }
+        s = { origin: key, firstAt: Date.now(), lastAt: 0, me: 0, list: 0, print: 0, drawer: 0, lists: 0, prints: 0 };
+        sites.set(key, s);
+        log.info(`POS site connected: ${key}`);
+      }
+      const now = Date.now();
+      s.lastAt = now;
+      s[kind] = now;
+      if (kind === 'list') s.lists += 1;
+      if (kind === 'print') s.prints += 1;
+    },
     status: async () => ({
       agent: {
         version: VERSION,
@@ -325,6 +345,10 @@ function run() {
       recentJobs: recentJobs.slice(0, 100),
       drawerOrigins: config.get().drawerOrigins,
       blockedOrigins: Array.from(blocked.values()),
+      now: Date.now(),
+      sites: [...sites.values()]
+        .sort((a, b) => b.lastAt - a.lastAt)
+        .map((s) => Object.assign({}, s, { drawerAllowed: originMatches(s.origin, config.get().drawerOrigins) })),
       logs: log.recent(200),
     }),
   };

@@ -14,6 +14,14 @@ const config = require('./config');
 const { renderStatusPage } = require('./statusPage');
 
 const MAX_BODY = 25 * 1024 * 1024;
+/** POS endpoints worth recording per site (the print-station POS polls getPrinters every 60 s). */
+const POS_CALLS = {
+  'GET /me': 'me',
+  'GET /getprinters': 'list',
+  'POST /print': 'print',
+  'POST /opendrawer': 'drawer',
+  'POST /open-drawer': 'drawer',
+};
 
 class HttpError extends Error {
   constructor(status, message, extra) {
@@ -135,6 +143,10 @@ function createHttpServer(app) {
     const method = req.method;
 
     if (method === 'OPTIONS') return preflight(req, res, path);
+
+    // Which POS websites reach this agent, and how (diagnoses "no print station is online").
+    const posCall = POS_CALLS[`${method} ${path}`];
+    if (posCall && req.headers.origin && !isOwnOrigin(req.headers.origin)) app.noteSite(req.headers.origin, posCall);
 
     if (method === 'GET' && path === '/me') return send(req, res, 200, app.me());
     if (method === 'GET' && path === '/getprinters') {
