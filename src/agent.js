@@ -7,7 +7,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { IS_WIN, VERSION, PRODUCT, DATA_DIR, isSea } = require('./env');
+const { IS_WIN, VERSION, PRODUCT, DATA_DIR, APP_DIR, isSea } = require('./env');
+const appdirs = require('./appdirs');
 const { createLogger } = require('./log');
 const config = require('./config');
 const { PrinterRegistry } = require('./printers');
@@ -18,6 +19,32 @@ const { createHttpServer, statusFor, HttpError, originMatches } = require('./htt
 
 const EXIT_RESTART = 75;
 const UPDATER_TASK = 'Softwari Print Agent Updater';
+
+/** Libraries missing from this installed copy ([] = healthy; development runs are not checked). */
+const INSTALL_MISSING = isSea() ? appdirs.missingFiles(APP_DIR) : [];
+
+/**
+ * A damaged copy cannot print. Ask the SYSTEM updater to reinstall a complete copy into a fresh
+ * folder (it does that even for the same version). At most once per 10 minutes.
+ */
+function requestRepair(log) {
+  const marker = path.join(DATA_DIR, 'repair-requested.txt');
+  try {
+    const last = Number(fs.readFileSync(marker, 'utf8')) || 0;
+    if (Date.now() - last < 10 * 60 * 1000) return log.warn('repair already requested a few minutes ago; waiting for it');
+  } catch (e) {
+    /* first request */
+  }
+  try {
+    fs.writeFileSync(marker, String(Date.now()));
+  } catch (e) {
+    /* best effort */
+  }
+  if (!IS_WIN) return;
+  const r = spawnSync('schtasks.exe', ['/Run', '/TN', UPDATER_TASK], { windowsHide: true, encoding: 'utf8', timeout: 15000 });
+  if (r.status === 0) log.warn('automatic repair started: a complete copy is downloaded and installed (1-3 minutes)');
+  else log.error('could not start the automatic repair. Download and run the installer again: https://github.com/MohamedMagdy90/print-agent/releases/latest/download/SoftwariPrintAgentSetup.zip');
+}
 
 /** What the SYSTEM updater last did (written next to the program, readable by everyone). */
 function updateStatus() {
@@ -342,6 +369,7 @@ function run() {
       spooler: spool ? spool.info() : null,
       printers: registry.all().map(printerView),
       listError: registry.listError,
+      install: { dir: APP_DIR, missing: INSTALL_MISSING },
       recentJobs: recentJobs.slice(0, 100),
       drawerOrigins: config.get().drawerOrigins,
       blockedOrigins: Array.from(blocked.values()),
@@ -379,6 +407,10 @@ function run() {
       log.info(`listening on http://localhost:${config.get().port} (${hosts.join(', ')})`);
       // IPv6 loopback too, so "localhost" never waits on a failed ::1 attempt.
       if (!config.get().listenLan) listenOn('::1').catch(() => {});
+      if (INSTALL_MISSING.length) {
+        log.error(`this installation is damaged: missing ${INSTALL_MISSING.join(', ')} in ${APP_DIR}. Printers cannot be used until it is repaired.`);
+        requestRepair(log);
+      }
       registry.start();
       health.start();
       renderer.warm();

@@ -24,14 +24,28 @@ function fail(msg) {
   process.exit(1);
 }
 
-const version = arg('version') || fail('--version is required');
+const version = arg('version') || (args.includes('--check-key') ? '' : fail('--version is required'));
 const out = path.resolve(arg('out') || 'dist');
 const keyPem = process.env.UPDATE_SIGNING_KEY || (arg('key') ? fs.readFileSync(arg('key'), 'utf8') : '');
 if (!keyPem.includes('PRIVATE KEY')) {
   fail('no signing key: set the UPDATE_SIGNING_KEY secret (PEM) or pass --key=<file>');
 }
-const privateKey = crypto.createPrivateKey(keyPem);
+let privateKey;
+try {
+  privateKey = crypto.createPrivateKey(keyPem);
+} catch (error) {
+  fail(`the signing key could not be read (copy all 3 lines of update-signing-key.pem): ${error.message}`);
+}
 if (privateKey.asymmetricKeyType !== 'ed25519') fail('the signing key must be an Ed25519 key');
+// Never publish a manifest the installed agents would reject: the key must match the one built in.
+const builtIn = (fs.readFileSync(path.join(__dirname, '..', 'src', 'updater.js'), 'utf8').match(/RELEASE_PUBLIC_KEY = '([^']+)'/) || [])[1];
+const derived = crypto.createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).toString('base64');
+if (builtIn && builtIn !== derived) {
+  fail(`this signing key does NOT match the public key built into the agents (src/updater.js).\n  built in: ${builtIn}\n  this key: ${derived}`);
+}
+console.log('[manifest] signing key matches the public key built into the agents');
+// --check-key: only verify the key (used by the "Check signing key" workflow run), sign nothing.
+if (args.includes('--check-key')) process.exit(0);
 
 const platforms = {};
 for (const spec of args.filter((a) => a.startsWith('--file='))) {

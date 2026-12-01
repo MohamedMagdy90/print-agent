@@ -37,7 +37,7 @@ const argValue = (name) => {
   return hit ? String(hit).slice(name.length + 3) : null;
 };
 /** Active app folder: current.txt names it (app-<version>); older installs used "app". */
-function currentAppDir() {
+function pointedAppDir() {
   try {
     const name = fs.readFileSync(path.join(exeDir, 'current.txt'), 'utf8').trim();
     if (/^app(-[\w.-]+)?$/.test(name) && fs.existsSync(path.join(exeDir, name, 'src', 'main.js'))) return path.join(exeDir, name);
@@ -45,6 +45,27 @@ function currentAppDir() {
     /* legacy layout */
   }
   return path.join(exeDir, 'app');
+}
+/** The app's own folder rules (src/appdirs.js, built-ins only) from an unpacked copy, or null. */
+function loadAppdirs(appDir) {
+  const file = path.join(appDir, 'src', 'appdirs.js');
+  if (!fs.existsSync(file)) return null;
+  try {
+    return createRequire(file)(file);
+  } catch (e) {
+    return null;
+  }
+}
+/** Start from the pointed folder if complete, else from the newest complete copy next to it. */
+function currentAppDir() {
+  const pointed = pointedAppDir();
+  const ad = loadAppdirs(pointed);
+  if (!ad) return pointed;
+  try {
+    return ad.bestAppDir(exeDir);
+  } catch (e) {
+    return pointed;
+  }
 }
 const appMain = path.join(currentAppDir(), 'src', 'main.js');
 const silent = has('/s', '/silent', '--silent', '/quiet', '/verysilent');
@@ -479,22 +500,20 @@ async function install() {
       fs.mkdirSync(staging, { recursive: true });
       const index = unpack(staging);
       version = index.version || '';
-      // Side-by-side version folders; current.txt names the active one (this is what makes
-      // silent updates and instant rollback possible).
-      const appName = `app-${version}`;
-      const appDir = path.join(installDir, appName);
-      fs.rmSync(appDir, { recursive: true, force: true });
-      fs.renameSync(path.join(staging, 'app'), appDir);
-      fs.rmSync(staging, { recursive: true, force: true });
-      const pointer = path.join(installDir, 'current.txt');
-      fs.writeFileSync(`${pointer}.tmp`, appName);
-      fs.renameSync(`${pointer}.tmp`, pointer);
-      for (const name of fs.readdirSync(installDir)) {
-        const full = path.join(installDir, name);
-        if ((/^app(-[\w.-]+)?$/.test(name) && name !== appName) || /^app\.(old|new)-\d+$/.test(name) || /\.(old|bad)-\d+$/.test(name) || name === 'updates') {
-          fs.rmSync(full, { recursive: true, force: true });
-        }
+      // Side-by-side version folders; current.txt names the active one. The folder in use is never
+      // deleted or overwritten in place (a reinstall of the same version gets a fresh folder), the
+      // new copy is verified complete before the switch, and old folders are removed only when
+      // nothing inside them is in use any more.
+      const ad = loadAppdirs(path.join(staging, 'app'));
+      if (!ad) throw new Error('installer payload is damaged (src/appdirs.js missing); download the setup again');
+      const appName = ad.place(installDir, path.join(staging, 'app'), version);
+      ad.setCurrent(installDir, appName);
+      try {
+        fs.rmSync(staging, { recursive: true, force: true });
+      } catch (e) {
+        /* removed on the next install/update */
       }
+      ad.cleanup(installDir, [appName]);
       const tmpExe = `${targetExe}.new`;
       fs.copyFileSync(exe, tmpExe);
       setSubsystem(tmpExe, 2); // runs without a console window

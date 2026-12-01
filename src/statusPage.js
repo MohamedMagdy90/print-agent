@@ -207,6 +207,8 @@ ol.steps b{font-weight:600}
     var list = s.printers || [];
     $('pcount').textContent = list.length ? list.length + ' found' : '';
     if (busyInGrid()) return;
+    var miss = s.install && s.install.missing;
+    if (miss && miss.length && !list.length){ setHtml('printers', '<div class="empty" style="color:var(--bad);border-color:#e6b8ab">This installation is damaged (missing '+esc(miss.join(', '))+'), so printers cannot be read.<br>A complete copy is being downloaded and installed automatically (1-3 minutes).<br>If this stays, download and run the installer again.</div>'); return; }
     if (!list.length){ setHtml('printers', '<div class="empty">No printers found on this PC.<br>Install the printer in Windows, or add a network printer below.</div>'); return; }
     setHtml('printers', list.map(function(p){
       var st = (p.lane && p.lane.stats) || {};
@@ -329,7 +331,9 @@ ol.steps b{font-weight:600}
     $('heals').textContent = String((r.crashes||0)+(r.timeouts||0)+((s.supervisor&&s.supervisor.restarts)||0)+spoolHeals);
     var down = (s.printers||[]).filter(isDown);
     var dot=$('odot'), txt=$('otext');
-    if (r.lastError && r.state !== 'ready' && r.starts > 1) { dot.className='dot bad'; txt.textContent='Renderer problem'; }
+    var broken = s.install && s.install.missing && s.install.missing.length;
+    if (broken) { dot.className='dot bad'; txt.textContent='Installation damaged · repairing'; }
+    else if (r.lastError && r.state !== 'ready' && r.starts > 1) { dot.className='dot bad'; txt.textContent='Renderer problem'; }
     else if (down.length) { dot.className='dot bad'; txt.textContent = down.length+' printer'+(down.length>1?'s':'')+' offline'; }
     else if (!(s.printers||[]).length) { dot.className='dot warn'; txt.textContent='No printers'; }
     else { dot.className='dot ok'; txt.textContent='All printers ready'; }

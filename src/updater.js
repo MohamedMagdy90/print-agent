@@ -19,6 +19,7 @@ const { spawnSync } = require('node:child_process');
 const { IS_WIN, isSea, argValue } = require('./env');
 const { createLogger } = require('./log');
 const config = require('./config');
+const appdirs = require('./appdirs');
 
 /** Public half of the Softwari release signing key (Ed25519, DER/SPKI, base64). */
 const RELEASE_PUBLIC_KEY = 'MCowBQYDK2VwAyEA7Fo19hxPfTfPoLH/ZZpVj0sjoX+ATgvECttr+6wOsN4=';
@@ -99,13 +100,12 @@ function note(state, text) {
 }
 
 function currentDirName(dir) {
-  try {
-    const name = fs.readFileSync(path.join(dir, 'current.txt'), 'utf8').trim();
-    if (/^app(-[\w.-]+)?$/.test(name) && fs.existsSync(path.join(dir, name, 'src', 'main.js'))) return name;
-  } catch (e) {
-    /* legacy layout */
-  }
-  return 'app';
+  return appdirs.currentName(dir);
+}
+
+/** Libraries missing from the active copy ([] = healthy). A damaged copy is reinstalled. */
+function damage(dir) {
+  return appdirs.missingFiles(path.join(dir, currentDirName(dir)));
 }
 
 function installedVersion(dir) {
@@ -206,20 +206,9 @@ async function waitForVersion(version, timeoutMs) {
   return false;
 }
 
+// Folders still in use are left alone (see appdirs.retire); never throws.
 function cleanup(dir, keep) {
-  for (const name of fs.readdirSync(dir)) {
-    const full = path.join(dir, name);
-    try {
-      if (/^app(-[\w.-]+)?$/.test(name) && !keep.includes(name) && fs.statSync(full).isDirectory()) {
-        fs.rmSync(full, { recursive: true, force: true });
-      } else if (/\.(old|bad)-\d+$/.test(name)) {
-        fs.rmSync(full, { force: true }); // still locked if an old process runs: next time
-      }
-    } catch (e) {
-      /* in use: try again next run */
-    }
-  }
-  fs.rmSync(path.join(dir, 'updates'), { recursive: true, force: true });
+  appdirs.cleanup(dir, keep);
 }
 
 /* --------------------------------------------------------------- install */
@@ -250,7 +239,7 @@ async function finalize(dir, state) {
   state.current = p.version;
   note(state, `updated ${p.previousVersion} -> ${p.version}`);
   saveState(dir, state);
-  cleanup(dir, [`app-${p.version}`, p.previousDir]);
+  cleanup(dir, [p.dir || `app-${p.version}`].concat(p.repair ? [] : [p.previousDir]));
 }
 
 /** A switch made while nobody was signed in is confirmed (or undone) on a later run. */
@@ -265,7 +254,7 @@ async function verifyPending(dir, state) {
   log.info(`waiting to confirm ${p.version} (no signed-in user yet)`);
 }
 
-async function apply(dir, state, manifest, entry) {
+async function apply(dir, state, manifest, entry, repair) {
   const version = manifest.version;
   const updates = path.join(dir, 'updates');
   fs.mkdirSync(updates, { recursive: true });
@@ -290,10 +279,13 @@ async function apply(dir, state, manifest, entry) {
   const quiet = await waitForQuietMoment();
   log.info(`installing ${version} (${quiet})`);
 
-  const target = path.join(dir, `app-${version}`);
-  fs.rmSync(target, { recursive: true, force: true });
-  fs.renameSync(path.join(stage, 'app'), target);
-  fs.rmSync(stage, { recursive: true, force: true });
+  // Always a fresh folder, verified complete: the copy in use is never touched.
+  const name = appdirs.place(dir, path.join(stage, 'app'), version);
+  try {
+    fs.rmSync(stage, { recursive: true, force: true });
+  } catch (e) {
+    /* removed with updates/ next time */
+  }
 
   // A running program file can be renamed on Windows: running processes keep the old one,
   // everything started from now on uses the new one.
@@ -308,18 +300,22 @@ async function apply(dir, state, manifest, entry) {
 
   state.pending = {
     version,
+    dir: name,
+    repair: Boolean(repair),
     previousVersion: installedVersion(dir),
     previousDir: currentDirName(dir),
     previousExe,
     appliedAt: Date.now(),
   };
-  writeAtomic(path.join(dir, 'current.txt'), `app-${version}`);
+  appdirs.setCurrent(dir, name);
   saveState(dir, state);
 
   if (!(await handover())) {
     log.info(`switched to ${version}; it starts with the next sign-in`);
     return;
   }
+  // a repair keeps the same version number: give the old agent time to hand over first
+  if (repair) await sleep(5000);
   if (await waitForVersion(version, HEALTH_TIMEOUT_MS)) await finalize(dir, state);
   else await rollback(dir, state, `did not answer within ${HEALTH_TIMEOUT_MS / 1000}s`);
 }
@@ -335,6 +331,7 @@ async function check() {
 
   await verifyPending(dir, state);
   if (state.pending) return saveState(dir, state);
+  appdirs.tidy(dir); // damaged folders left by older versions (never the active one)
 
   const url = argValue('manifest-url', '') || DEFAULT_MANIFEST;
   const [manifestBytes, sigBytes] = await Promise.all([
@@ -351,9 +348,17 @@ async function check() {
   const current = installedVersion(dir);
   state.current = current;
   state.available = manifest.version;
+  const missing = damage(dir);
 
   if (!entry) {
     note(state, `no ${platformKey()} build in ${manifest.version}`);
+  } else if (missing.length && cmpVersion(manifest.version, current) >= 0) {
+    // Damaged install (files removed by a failed reinstall, cleanup tool or antivirus): reinstall
+    // a complete copy into a fresh folder, even when it is the same version.
+    log.warn(`installation is damaged (missing ${missing.join(', ')}); repairing with ${manifest.version}`);
+    saveState(dir, state);
+    await apply(dir, state, manifest, entry, true);
+    return;
   } else if (cmpVersion(manifest.version, current) <= 0) {
     state.lastResult = `up to date (${current})`;
     log.info(state.lastResult);
@@ -395,4 +400,4 @@ function run() {
     });
 }
 
-module.exports = { run, cmpVersion, platformKey, RELEASE_PUBLIC_KEY };
+module.exports = { run, cmpVersion, platformKey, damage, RELEASE_PUBLIC_KEY };
