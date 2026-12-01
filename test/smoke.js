@@ -99,7 +99,9 @@ async function main() {
   const kitchen = fake.start({ port: 19101, out: path.join(outDir, 'kitchen') });
   const receipt = fake.start({ port: 19102, out: path.join(outDir, 'receipt') });
   const bar = fake.start({ port: 19103, out: path.join(outDir, 'bar58') });
-  const sup = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'main.js')], {
+  // SPA_SMOKE_EXE: test a packaged single-executable build instead of the source tree.
+  const exe = process.env.SPA_SMOKE_EXE;
+  const sup = spawn(exe || process.execPath, exe ? [] : [path.join(__dirname, '..', 'src', 'main.js')], {
     env: Object.assign({}, process.env, { SPA_DATA_DIR: dataDir }),
     stdio: 'ignore',
   });
