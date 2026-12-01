@@ -5,6 +5,7 @@
  *   node build/build-win.js                      -> <out>/SoftwariPrintAgentSetup.exe (+ .zip)
  *   node build/build-win.js --target=linux-arm64 -> <out>/SoftwariPrintAgent-linux-arm64 (test build)
  *   options: --out=<dir> (default $TMPDIR/spa-dist)  --cache=<dir> (downloads)
+ *            --version=<x.y.z> (override package.json)  --src=<dir> (build another source tree)
  *
  * Steps: stage app + production deps -> prune to the target platform -> pack -> SEA blob ->
  * inject into the matching Node runtime (version = this Node's version) -> zip.
@@ -23,6 +24,8 @@ const arg = (k, d) => {
   return hit ? hit.slice(k.length + 3) : d;
 };
 const TARGET = arg('target', 'win-x64');
+const SRC = path.resolve(arg('src', ROOT));
+const VERSION_OVERRIDE = arg('version', '');
 const NODE_VERSION = process.versions.node;
 const OUT = path.resolve(arg('out', path.join(os.tmpdir(), 'spa-dist')));
 const CACHE = path.resolve(arg('cache', path.join(os.tmpdir(), 'spa-build-cache')));
@@ -64,8 +67,10 @@ function stage() {
   fs.rmSync(WORK, { recursive: true, force: true });
   const app = path.join(WORK, 'app');
   fs.mkdirSync(app, { recursive: true });
-  fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(app, 'package.json'));
-  copyDir(path.join(ROOT, 'src'), path.join(app, 'src'));
+  const pkg = JSON.parse(fs.readFileSync(path.join(SRC, 'package.json'), 'utf8'));
+  if (VERSION_OVERRIDE) pkg.version = VERSION_OVERRIDE;
+  fs.writeFileSync(path.join(app, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`);
+  copyDir(path.join(SRC, 'src'), path.join(app, 'src'));
   log('installing production dependencies');
   const hasBun = spawnSync('bun', ['--version'], { shell: process.platform === 'win32' }).status === 0;
   if (hasBun) sh('bun', ['install', '--production', '--no-save'], { cwd: app });

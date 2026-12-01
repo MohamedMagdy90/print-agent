@@ -152,6 +152,13 @@ class Executor {
     const html = job.kind === 'text' ? `<pre style="font:13px monospace;white-space:pre-wrap">${escapeHtml(job.text)}</pre>` : job.html;
 
     if (prof.mode === 'escpos') {
+      // Printer shown offline: one quick connection test first, so a dead printer fails in
+      // milliseconds instead of after rendering. A printer that was only busy prints normally.
+      if (prof.ip && this.health && this.health.isSuspect(prof.name)) {
+        const r = await probeTcp(prof.ip, prof.tcpPort, 1500);
+        if (!r.ok && r.kind === 'offline') throw err('offline', `${prof.ip}:${prof.tcpPort} is not answering`);
+        if (!r.ok && prof.source !== 'windows') throw err('refused_no_fallback', `${prof.ip}:${prof.tcpPort} refuses connections`);
+      }
       const t0 = Date.now();
       const bytes = await this.renderer.render({
         html,

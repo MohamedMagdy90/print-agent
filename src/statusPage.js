@@ -41,7 +41,8 @@ section{margin-top:34px}
 h2{margin:0;font:600 13px/1 var(--display);letter-spacing:.2em;text-transform:uppercase}
 h2 em{font-style:normal;color:var(--muted);letter-spacing:.06em;margin-left:8px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:16px}
-.ticket{position:relative;background:var(--card);border:1px solid var(--rule);padding:16px 16px 14px;box-shadow:0 8px 18px -14px rgba(23,22,15,.35);animation:feed .35s ease both}
+.ticket{position:relative;background:var(--card);border:1px solid var(--rule);padding:16px 16px 14px;box-shadow:0 8px 18px -14px rgba(23,22,15,.35)}
+.grid.intro .ticket{animation:feed .35s ease both}
 .ticket:before{content:"";position:absolute;left:-1px;right:-1px;top:-7px;height:7px;background:linear-gradient(-45deg,var(--card) 4px,transparent 0) 0 0/10px 7px repeat-x,linear-gradient(45deg,var(--card) 4px,transparent 0) 0 0/10px 7px repeat-x}
 .ticket.down{border-color:#e3b9ad}
 .ticket.down .t-name{color:var(--bad)}
@@ -107,7 +108,7 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
 
   <section>
     <div class="sec-h"><h2>Printers<em id="pcount"></em></h2><button class="ghost" data-act="refresh">Re-scan printers</button></div>
-    <div class="grid" id="printers"><div class="empty">Looking for printers…</div></div>
+    <div class="grid intro" id="printers"><div class="empty">Looking for printers…</div></div>
   </section>
 
   <section class="two">
@@ -147,7 +148,7 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
   </section>
 
   <section>
-    <div class="sec-h"><h2>System</h2><button class="ghost" data-act="restart">Restart agent</button></div>
+    <div class="sec-h"><h2>System</h2><div style="display:flex;gap:8px"><button class="ghost" data-act="check-updates">Check for updates</button><button class="ghost" data-act="restart">Restart agent</button></div></div>
     <div class="panel">
       <div class="meta" style="margin:0;border-top:0" id="sys"></div>
       <details style="margin-top:10px"><summary>Logs</summary><pre class="logs" id="logs"></pre></details>
@@ -168,6 +169,10 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
   function dur(ms){ var s=Math.floor((ms||0)/1000), d=Math.floor(s/86400), h=Math.floor(s%86400/3600), m=Math.floor(s%3600/60);
     return d ? d+'d '+h+'h' : h ? h+'h '+m+'m' : m ? m+'m '+(s%60)+'s' : s+'s'; }
   function time(t){ return new Date(t).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'}); }
+  // Replace a section only when its content really changed, so nothing flickers, scrolls or closes.
+  function setHtml(id, html){ var el=$(id); if (el._html === html) return false; el._html = html; el.innerHTML = html; return true; }
+  // Someone is using a dropdown/field on a printer card: leave the cards alone until they are done.
+  function busyInGrid(){ var a=document.activeElement; return a && a !== document.body && $('printers').contains(a) && /^(SELECT|INPUT)$/.test(a.tagName); }
   function opt(v, cur, label){ return '<option value="'+esc(v)+'"'+(String(cur)===String(v)?' selected':'')+'>'+esc(label)+'</option>'; }
   function conn(p){
     if (p.source === 'network') return '<span class="badge">LAN '+esc(p.ip)+'</span>';
@@ -186,8 +191,9 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
   function renderPrinters(s){
     var list = s.printers || [];
     $('pcount').textContent = list.length ? list.length + ' found' : '';
-    if (!list.length){ $('printers').innerHTML = '<div class="empty">No printers found on this PC.<br>Install the printer in Windows, or add a network printer below.</div>'; return; }
-    $('printers').innerHTML = list.map(function(p){
+    if (busyInGrid()) return;
+    if (!list.length){ setHtml('printers', '<div class="empty">No printers found on this PC.<br>Install the printer in Windows, or add a network printer below.</div>'); return; }
+    setHtml('printers', list.map(function(p){
       var st = (p.lane && p.lane.stats) || {};
       var err = isDown(p) ? ((p.health && p.health.reason) || (p.lane && p.lane.downReason) || p.statusText || 'Printer is not answering') : '';
       if (err && p.health && p.health.since) err += ' - since ' + time(p.health.since);
@@ -209,20 +215,21 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
         '<div class="actions"><button data-act="test">Test print</button>'+(p.source==='network'?'<button class="ghost" data-act="remove-net">Remove</button>':'')+
           '<div class="stat">'+(st.ok||0)+' printed · '+(st.failed||0)+' failed<br>'+(st.lastMs?('last '+st.lastMs+' ms'):'no jobs yet')+'</div></div>'+
       '</div>';
-    }).join('');
+    }).join(''));
+    var g=$('printers'); if (g.classList.contains('intro')) setTimeout(function(){ g.classList.remove('intro'); }, 700);
   }
   function renderOrigins(s){
-    $('origins').innerHTML = (s.drawerOrigins||[]).map(function(o){ return '<li><span>'+esc(o)+'</span><button class="x" data-act="rm-origin" data-origin="'+esc(o)+'">remove</button></li>'; }).join('') || '<li class="muted">No sites allowed</li>';
+    setHtml('origins', (s.drawerOrigins||[]).map(function(o){ return '<li><span>'+esc(o)+'</span><button class="x" data-act="rm-origin" data-origin="'+esc(o)+'">remove</button></li>'; }).join('') || '<li class="muted">No sites allowed</li>');
     var b = s.blockedOrigins || [];
-    $('blocked').innerHTML = b.length ? '<p class="hint" style="color:var(--bad)">Blocked attempts:</p><ul class="list">'+b.map(function(x){
-      return '<li><span>'+esc(x.origin)+' <span class="muted">×'+x.count+'</span></span><button class="ghost" data-act="allow-origin" data-origin="'+esc(x.origin)+'">Allow</button></li>'; }).join('')+'</ul>' : '';
+    setHtml('blocked', b.length ? '<p class="hint" style="color:var(--bad)">Blocked attempts:</p><ul class="list">'+b.map(function(x){
+      return '<li><span>'+esc(x.origin)+' <span class="muted">×'+x.count+'</span></span><button class="ghost" data-act="allow-origin" data-origin="'+esc(x.origin)+'">Allow</button></li>'; }).join('')+'</ul>' : '');
   }
   function renderJobs(s){
     var jobs = s.recentJobs || [], ok = jobs.filter(function(j){return j.ok;}).length;
     $('jobsum').textContent = jobs.length ? ok + ' / ' + jobs.length + ' succeeded' : '';
-    $('jobs').innerHTML = jobs.slice(0, 60).map(function(j){
+    setHtml('jobs', jobs.slice(0, 60).map(function(j){
       return '<tr><td>'+time(j.at)+'</td><td>'+esc(j.printer)+'</td><td>'+esc(j.doc||j.kind)+'</td><td class="'+(j.ok?'ok-t':'bad-t')+'">'+(j.ok?'printed':esc(j.reason+(j.message?': '+j.message:'')))+'</td><td class="muted">'+esc(j.route||'')+'</td><td class="r">'+(j.ms||'')+'</td></tr>';
-    }).join('') || '<tr><td colspan="6" class="muted">No jobs yet. Use "Test print" on a printer.</td></tr>';
+    }).join('') || '<tr><td colspan="6" class="muted">No jobs yet. Use "Test print" on a printer.</td></tr>');
   }
   function renderSys(s){
     var a=s.agent, r=s.renderer||{}, sup=s.supervisor||{};
@@ -231,12 +238,25 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
       ['Renderer', (r.state||'-')+(r.readyInfo&&r.readyInfo.version?' · '+r.readyInfo.version:'')+(r.lastError&&r.state!=='ready'?' · '+r.lastError:'')],
       ['Renderer recoveries', (r.crashes||0)+' crashes · '+(r.timeouts||0)+' timeouts'],
       ['Printer drivers isolated', ((s.spooler&&s.spooler.printers)||[]).length+' worker(s)'],
-      ['Supervisor', sup.pid ? ('pid '+sup.pid+' · agent restarts: '+(sup.restarts||0)) : 'not running (development mode)']
+      ['Supervisor', sup.pid ? ('pid '+sup.pid+' · agent restarts: '+(sup.restarts||0)) : 'not running (development mode)'],
+      ['Automatic updates', updText(s.updates)]
     ];
-    $('sys').innerHTML = rows.map(function(x){ return '<div><span>'+esc(x[0])+'</span><span title="'+esc(x[1])+'">'+esc(x[1])+'</span></div>'; }).join('');
+    setHtml('sys', rows.map(function(x){ return '<div><span>'+esc(x[0])+'</span><span title="'+esc(x[1])+'">'+esc(x[1])+'</span></div>'; }).join(''));
     var el=$('logs'), atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 20;
-    el.innerHTML = (s.logs||[]).slice(-200).map(function(l){ var c = l.level==='ERROR'?'e':l.level==='WARN'?'w':''; return '<span class="'+c+'">'+time(l.at)+' '+esc(l.text)+'</span>'; }).join('\\n');
-    if (atBottom) el.scrollTop = el.scrollHeight;
+    var changed = setHtml('logs', (s.logs||[]).slice(-200).map(function(l){ var c = l.level==='ERROR'?'e':l.level==='WARN'?'w':''; return '<span class="'+c+'">'+time(l.at)+' '+esc(l.text)+'</span>'; }).join('\\n'));
+    if (changed && atBottom) el.scrollTop = el.scrollHeight;
+  }
+  function updText(u){
+    if (!u) return '-';
+    if (!u.enabled) return 'turned off';
+    if (!u.installed) return 'only on installed PCs';
+    if (u.pending) return 'installing '+u.pending+'…';
+    var t = 'v'+(u.current||'?');
+    if (u.lastError) t += ' · last check failed: '+u.lastError;
+    else if (u.lastResult) t += ' · '+u.lastResult;
+    if (u.lastCheckAt) t += ' · checked '+time(u.lastCheckAt);
+    else t += ' · first check within 6 h';
+    return t;
   }
   function renderTop(s){
     $('port').textContent = s.agent.port; $('ver').textContent = s.agent.version; $('uptime').textContent = dur(s.agent.uptimeMs);
@@ -262,7 +282,7 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
     var sel = e.target.closest('select[data-k]'); if (!sel) return;
     var card = sel.closest('[data-name]'), patch = {};
     patch[sel.dataset.k] = sel.dataset.k === 'paperMm' ? Number(sel.value) : sel.value;
-    api('printer', { name: card.dataset.name, patch: patch }).then(function(){ toast('Saved for ' + card.dataset.name); load(); }).catch(function(err){ toast(err.message); });
+    api('printer', { name: card.dataset.name, patch: patch }).then(function(){ toast('Saved for ' + card.dataset.name); sel.blur(); load(); }).catch(function(err){ toast(err.message); });
   });
   document.addEventListener('click', function(e){
     var b = e.target.closest('button[data-act]'); if (!b) return;
@@ -271,6 +291,7 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
     var done = function(){ busy[key] = false; b.disabled = false; load(); }, p;
     if (act === 'test') p = api('test', { name: name }).then(function(r){ toast(r.result && r.result.ok ? 'Test page sent to '+name+' ('+(r.result.ms||0)+' ms)' : 'Test failed: '+((r.result&&r.result.message)||'unknown')); });
     else if (act === 'refresh') p = api('refresh', {}).then(function(){ toast('Printer list refreshed'); });
+    else if (act === 'check-updates') p = api('check-updates', {}).then(function(){ toast('Checking for updates… the result appears under System in a minute'); });
     else if (act === 'restart') { if (!confirm('Restart the print agent now? Printing pauses for a few seconds.')) { done(); return; } p = api('restart', {}).then(function(){ toast('Restarting…'); }); }
     else if (act === 'add-net') p = api('network-printer', { action:'add', name:$('np-name').value, ip:$('np-ip').value, port:Number($('np-port').value)||9100, paperMm:Number($('np-paper').value) }).then(function(){ toast('Network printer added'); $('np-name').value=''; $('np-ip').value=''; });
     else if (act === 'remove-net') p = api('network-printer', { action:'remove', name:name }).then(function(){ toast('Removed'); });

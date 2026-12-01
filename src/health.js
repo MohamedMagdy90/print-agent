@@ -9,7 +9,10 @@
  */
 const { probeTcp } = require('./transport/tcp');
 
-const INTERVAL_MS = 15000;
+const INTERVAL_MS = Number(process.env.SPA_HEALTH_INTERVAL_MS) || 15000; // env: tests only
+// Two misses in a row before "offline": a printer shared by two PCs can miss one check while the
+// other PC is printing to it.
+const MISSES_FOR_OFFLINE = 2;
 
 class HealthMonitor {
   constructor(opts) {
@@ -17,6 +20,7 @@ class HealthMonitor {
     this.lanes = opts.lanes;
     this.log = opts.log;
     this.state = new Map(); // lower-case name -> { state, reason, since, checkedAt }
+    this.misses = new Map(); // lower-case name -> consecutive failed checks
     this.running = false;
   }
 
@@ -38,15 +42,21 @@ class HealthMonitor {
     if (lane && (lane.running || lane.queue.length)) return; // printing right now
     const prof = this.registry.profile(desc, {});
     if (prof.ip && prof.mode === 'escpos') {
-      const r = await probeTcp(prof.ip, prof.tcpPort, 1500);
+      const key = desc.name.toLowerCase();
+      const r = await probeTcp(prof.ip, prof.tcpPort, 2000);
       if (r.ok) {
+        this.misses.set(key, 0);
         this.set(desc.name, 'online', '');
         if (lane && lane.down) lane.markUp('health check');
-      } else {
-        const reason = `${prof.ip}:${prof.tcpPort} is not answering (${r.kind})`;
-        this.set(desc.name, 'offline', reason);
-        this.lanes.lane(desc.name).markDown(reason);
+        return;
       }
+      const misses = (this.misses.get(key) || 0) + 1;
+      this.misses.set(key, misses);
+      if (misses < MISSES_FOR_OFFLINE) return;
+      const reason = r.kind === 'refused' ? `${prof.ip}:${prof.tcpPort} refuses connections (busy, or not a raw printer port)` : `${prof.ip}:${prof.tcpPort} is not answering (unplugged, switched off or wrong IP)`;
+      this.set(desc.name, 'offline', reason);
+      // Unreachable: fail tickets fast. "Refused" can mean busy with another PC: tickets still try.
+      if (r.kind !== 'refused') this.lanes.lane(desc.name).markDown(reason);
       return;
     }
     if (desc.source === 'windows') {
@@ -62,6 +72,12 @@ class HealthMonitor {
     } finally {
       this.running = false;
     }
+  }
+
+  /** Shown offline by the background check (used for a quick re-check before rendering a ticket). */
+  isSuspect(name) {
+    const h = this.state.get(String(name).toLowerCase());
+    return Boolean(h && h.state === 'offline');
   }
 
   /** Effective health: a printer that just failed a ticket counts as offline immediately. */

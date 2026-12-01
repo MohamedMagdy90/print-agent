@@ -5,6 +5,7 @@
  *   --role=agent   HTTP API + per-printer queues
  *   --role=render  HTML renderer worker
  *   --role=spool   Windows printer worker
+ *   --role=updater signed automatic update (run by the SYSTEM updater task)
  */
 const { argValue } = require('./env');
 
@@ -22,6 +23,9 @@ switch (role) {
     break;
   case 'spool':
     require('./spool/worker').run();
+    break;
+  case 'updater':
+    require('./updater').run();
     break;
   default:
     process.stderr.write(`unknown role ${role}\n`);

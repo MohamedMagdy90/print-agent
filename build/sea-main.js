@@ -21,6 +21,7 @@ const { createRequire } = require('node:module');
 
 const PRODUCT = 'Softwari Print Agent';
 const TASK_NAME = 'Softwari Print Agent';
+const UPDATER_TASK = 'Softwari Print Agent Updater';
 const EXE_NAME = 'SoftwariPrintAgent.exe';
 const UNINSTALL_KEY = 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SoftwariPrintAgent';
 const PORT = 2182;
@@ -35,7 +36,17 @@ const argValue = (name) => {
   const hit = args.find((a) => String(a).startsWith(`--${name}=`));
   return hit ? String(hit).slice(name.length + 3) : null;
 };
-const appMain = path.join(exeDir, 'app', 'src', 'main.js');
+/** Active app folder: current.txt names it (app-<version>); older installs used "app". */
+function currentAppDir() {
+  try {
+    const name = fs.readFileSync(path.join(exeDir, 'current.txt'), 'utf8').trim();
+    if (/^app(-[\w.-]+)?$/.test(name) && fs.existsSync(path.join(exeDir, name, 'src', 'main.js'))) return path.join(exeDir, name);
+  } catch (e) {
+    /* legacy layout */
+  }
+  return path.join(exeDir, 'app');
+}
+const appMain = path.join(currentAppDir(), 'src', 'main.js');
 const silent = has('/s', '/silent', '--silent', '/quiet', '/verysilent');
 
 /* ------------------------------------------------------------------ helpers */
@@ -331,6 +342,65 @@ function registerTask(targetExe, installDir) {
   return `Run key (scheduled task refused: ${(r.stderr || r.stdout).trim().split(/\r?\n/)[0]})`;
 }
 
+function updaterTaskXml(targetExe, installDir) {
+  return `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>Softwari</Author>
+    <Description>Installs signed Softwari Print Agent updates (startup, logon, every 6 hours).</Description>
+    <SecurityDescriptor>D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;GRGX;;;BU)</SecurityDescriptor>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger><Enabled>true</Enabled><Delay>PT2M</Delay></BootTrigger>
+    <LogonTrigger><Enabled>true</Enabled><Delay>PT3M</Delay></LogonTrigger>
+    <CalendarTrigger>
+      <StartBoundary>2026-01-01T03:30:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <Repetition><Interval>PT6H</Interval><Duration>P1D</Duration><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
+      <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>
+    </CalendarTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="System">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT30M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="System">
+    <Exec>
+      <Command>"${xmlEscape(targetExe)}"</Command>
+      <Arguments>--role=updater</Arguments>
+      <WorkingDirectory>${xmlEscape(installDir)}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>`;
+}
+
+function registerUpdaterTask(targetExe, installDir) {
+  const file = path.join(os.tmpdir(), `spa-updater-task-${process.pid}.xml`);
+  fs.writeFileSync(file, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(updaterTaskXml(targetExe, installDir), 'utf16le')]));
+  const r = run('schtasks.exe', ['/Create', '/TN', UPDATER_TASK, '/XML', file, '/F']);
+  try {
+    fs.unlinkSync(file);
+  } catch (e) {
+    /* ignore */
+  }
+  return r.code === 0 ? 'on (signed, every 6 hours)' : `not set up: ${(r.stderr || r.stdout).trim().split(/\r?\n/)[0]}`;
+}
+
 function registerUninstall(targetExe, installDir, version) {
   const add = (name, type, value) => run('reg.exe', ['add', UNINSTALL_KEY, '/v', name, '/t', type, '/d', String(value), '/f']);
   add('DisplayName', 'REG_SZ', PRODUCT);
@@ -345,12 +415,21 @@ function registerUninstall(targetExe, installDir, version) {
   add('NoRepair', 'REG_DWORD', 1);
 }
 
-function startMenuShortcut() {
-  const dir = path.join(process.env.ProgramData || 'C:\\ProgramData', 'Microsoft', 'Windows', 'Start Menu', 'Programs');
-  try {
-    fs.writeFileSync(path.join(dir, `${PRODUCT}.url`), `[InternetShortcut]\r\nURL=http://localhost:${PORT}/\r\n`);
-  } catch (e) {
-    /* optional */
+/** "Softwari Print Agent" shortcuts (Start menu + desktop) that open the status page. */
+function shortcutPaths() {
+  const programs = path.join(process.env.ProgramData || 'C:\\ProgramData', 'Microsoft', 'Windows', 'Start Menu', 'Programs');
+  const desktop = path.join(process.env.PUBLIC || 'C:\\Users\\Public', 'Desktop');
+  return [path.join(programs, `${PRODUCT}.url`), path.join(desktop, `${PRODUCT}.url`)];
+}
+
+function createShortcuts(targetExe) {
+  const body = `[InternetShortcut]\r\nURL=http://localhost:${PORT}/\r\nIconFile=${targetExe}\r\nIconIndex=0\r\n`;
+  for (const file of shortcutPaths()) {
+    try {
+      fs.writeFileSync(file, body);
+    } catch (e) {
+      /* optional */
+    }
   }
 }
 
@@ -380,6 +459,7 @@ async function install() {
     out(`  ${'-'.repeat(52)}`);
 
     await step('Stopping the previous version', async () => {
+      run('schtasks.exe', ['/End', '/TN', UPDATER_TASK]);
       run('schtasks.exe', ['/End', '/TN', TASK_NAME]);
       run('taskkill.exe', ['/F', '/T', '/IM', EXE_NAME, '/FI', `PID ne ${process.pid}`]);
       await sleep(1200);
@@ -399,12 +479,22 @@ async function install() {
       fs.mkdirSync(staging, { recursive: true });
       const index = unpack(staging);
       version = index.version || '';
-      const appDir = path.join(installDir, 'app');
-      const old = path.join(installDir, `app.old-${process.pid}`);
-      if (fs.existsSync(appDir)) fs.renameSync(appDir, old);
+      // Side-by-side version folders; current.txt names the active one (this is what makes
+      // silent updates and instant rollback possible).
+      const appName = `app-${version}`;
+      const appDir = path.join(installDir, appName);
+      fs.rmSync(appDir, { recursive: true, force: true });
       fs.renameSync(path.join(staging, 'app'), appDir);
       fs.rmSync(staging, { recursive: true, force: true });
-      fs.rmSync(old, { recursive: true, force: true });
+      const pointer = path.join(installDir, 'current.txt');
+      fs.writeFileSync(`${pointer}.tmp`, appName);
+      fs.renameSync(`${pointer}.tmp`, pointer);
+      for (const name of fs.readdirSync(installDir)) {
+        const full = path.join(installDir, name);
+        if ((/^app(-[\w.-]+)?$/.test(name) && name !== appName) || /^app\.(old|new)-\d+$/.test(name) || /\.(old|bad)-\d+$/.test(name) || name === 'updates') {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      }
       const tmpExe = `${targetExe}.new`;
       fs.copyFileSync(exe, tmpExe);
       setSubsystem(tmpExe, 2); // runs without a console window
@@ -417,8 +507,8 @@ async function install() {
       run('icacls.exe', [dataDir, '/grant', '*S-1-5-32-545:(OI)(CI)M', '/T', '/Q']);
     });
 
-    const how = await step('Auto-start and self-healing', async () => registerTask(targetExe, installDir));
-    void how;
+    await step('Auto-start and self-healing', async () => registerTask(targetExe, installDir));
+    await step('Automatic updates', async () => registerUpdaterTask(targetExe, installDir));
 
     await step('Starting the agent', async () => {
       // explorer.exe launches it as the signed-in user (not elevated), like a normal logon start.
@@ -437,12 +527,12 @@ async function install() {
     });
 
     registerUninstall(targetExe, installDir, version);
-    startMenuShortcut();
+    createShortcuts(targetExe);
 
     out('');
     if (/^ok/.test(alive)) {
       out('  Installed. The status page opens now: use "Test print" on each printer.');
-      out(`  Status page any time: http://localhost:${PORT}/  (Start menu: ${PRODUCT})`);
+      out(`  Status page any time: desktop / Start menu shortcut "${PRODUCT}", or http://localhost:${PORT}/`);
       if (!silent) spawn('explorer.exe', [`http://localhost:${PORT}/`], { detached: true, stdio: 'ignore' }).unref();
       if (!silent) await sleep(6000);
       process.exit(0);
@@ -463,15 +553,19 @@ async function install() {
 async function uninstall() {
   if (!IS_WIN) process.exit(1);
   if (!isAdmin()) return relaunchElevated();
+  run('schtasks.exe', ['/End', '/TN', UPDATER_TASK]);
+  run('schtasks.exe', ['/Delete', '/TN', UPDATER_TASK, '/F']);
   run('schtasks.exe', ['/End', '/TN', TASK_NAME]);
   run('schtasks.exe', ['/Delete', '/TN', TASK_NAME, '/F']);
   run('reg.exe', ['delete', 'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'SoftwariPrintAgent', '/f']);
   run('taskkill.exe', ['/F', '/T', '/IM', EXE_NAME, '/FI', `PID ne ${process.pid}`]);
   run('reg.exe', ['delete', UNINSTALL_KEY, '/f']);
-  try {
-    fs.unlinkSync(path.join(process.env.ProgramData || 'C:\\ProgramData', 'Microsoft', 'Windows', 'Start Menu', 'Programs', `${PRODUCT}.url`));
-  } catch (e) {
-    /* ignore */
+  for (const file of shortcutPaths()) {
+    try {
+      fs.unlinkSync(file);
+    } catch (e) {
+      /* ignore */
+    }
   }
   // The running exe cannot delete itself: remove the folder right after we exit.
   spawn('cmd.exe', ['/c', `ping 127.0.0.1 -n 4 >nul & rmdir /s /q "${exeDir}"`], { detached: true, stdio: 'ignore', windowsHide: true }).unref();

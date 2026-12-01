@@ -4,7 +4,10 @@
  * in worker processes), so it stays responsive whatever a printer does. Heartbeat to the
  * supervisor every 2 s; if it ever stops, the supervisor restarts it.
  */
-const { IS_WIN, VERSION, PRODUCT, DATA_DIR } = require('./env');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { IS_WIN, VERSION, PRODUCT, DATA_DIR, isSea } = require('./env');
 const { createLogger } = require('./log');
 const config = require('./config');
 const { PrinterRegistry } = require('./printers');
@@ -14,6 +17,19 @@ const { HealthMonitor } = require('./health');
 const { createHttpServer, statusFor, HttpError } = require('./http');
 
 const EXIT_RESTART = 75;
+const UPDATER_TASK = 'Softwari Print Agent Updater';
+
+/** What the SYSTEM updater last did (written next to the program, readable by everyone). */
+function updateStatus() {
+  const enabled = !(config.get().updates && config.get().updates.enabled === false);
+  if (!isSea()) return { enabled, installed: false };
+  try {
+    const st = JSON.parse(fs.readFileSync(path.join(path.dirname(process.execPath), 'update-state.json'), 'utf8'));
+    return { enabled, installed: true, current: st.current || VERSION, available: st.available || null, lastCheckAt: st.lastCheckAt || null, lastResult: st.lastResult || null, lastError: st.lastError || null, pending: st.pending ? st.pending.version : null };
+  } catch (e) {
+    return { enabled, installed: true, current: VERSION, lastCheckAt: null };
+  }
+}
 
 function testPageHtml(name, profile) {
   const safe = String(name).replace(/</g, '&lt;');
@@ -96,6 +112,7 @@ function run() {
   });
 
   const health = new HealthMonitor({ registry, lanes, log });
+  executor.health = health;
 
   async function resolvePrinter(name) {
     if (!name || typeof name !== 'string') throw new HttpError(400, 'No printer given');
@@ -196,6 +213,13 @@ function run() {
         const job = { id: ++jobSeq, kind: 'html', printerName: desc.name, doc: 'Test page', profile, html: testPageHtml(desc.name, profile), baseUrl: '' };
         return { result: await lanes.lane(desc.name).submit(job) };
       }
+      case 'check-updates': {
+        if (!IS_WIN || !isSea()) throw new HttpError(400, 'Updates are checked on installed Windows PCs only');
+        const r = spawnSync('schtasks.exe', ['/Run', '/TN', UPDATER_TASK], { windowsHide: true, encoding: 'utf8', timeout: 15000 });
+        if (r.status !== 0) throw new HttpError(500, `Could not start the update check: ${String(r.stderr || r.stdout).trim().split(/\r?\n/)[0]}`);
+        log.info('update check requested from status page');
+        return { started: true };
+      }
       case 'refresh':
         await registry.refresh();
         return { count: registry.all().length };
@@ -293,6 +317,7 @@ function run() {
         memoryMb: Math.round(process.memoryUsage().rss / 1048576),
       },
       supervisor: supervisorInfo,
+      updates: updateStatus(),
       renderer: renderer.info(),
       spooler: spool ? spool.info() : null,
       printers: registry.all().map(printerView),

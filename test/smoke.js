@@ -102,7 +102,7 @@ async function main() {
   // SPA_SMOKE_EXE: test a packaged single-executable build instead of the source tree.
   const exe = process.env.SPA_SMOKE_EXE;
   const sup = spawn(exe || process.execPath, exe ? [] : [path.join(__dirname, '..', 'src', 'main.js')], {
-    env: Object.assign({}, process.env, { SPA_DATA_DIR: dataDir }),
+    env: Object.assign({}, process.env, { SPA_DATA_DIR: dataDir, SPA_HEALTH_INTERVAL_MS: '3000' }),
     stdio: 'ignore',
   });
 
@@ -129,7 +129,8 @@ async function main() {
       check('CORS + Private Network preflight', pre.status === 204 && pre.headers.get('access-control-allow-private-network') === 'true');
 
       const first = await req('POST', '/print', { printer: 'Kitchen', inv_no: 'KOT-1', data: kot(1), dot: false, type: 'html' }, { Origin: 'https://hundred-coffee.softwari.com' });
-      check('POST /print prints a KOT', first.status === 200 && first.json.status === 'success', `${first.ms} ms via ${first.json.route}`);
+      // 202 = accepted and still printing (agent answers within 6 s by design; first ticket warms caches)
+      check('POST /print prints a KOT', (first.status === 200 || first.status === 202) && first.json.status === 'success', `${first.status} in ${first.ms} ms${first.json.route ? ` via ${first.json.route}` : ''}`);
       const b58 = await req('POST', '/print', { printer: 'bar 58', inv_no: 'BAR-1', data: kot(2) });
       check('case-insensitive name, 58 mm printer', b58.status === 200, `${b58.ms} ms`);
 
@@ -167,9 +168,14 @@ async function main() {
     }
 
     if (phase === 'health') {
-      // No ticket is sent: the background check alone must find the unplugged printer.
-      await sleep(6000);
-      const trusted = await req('GET', '/printers/status', null, { Origin: 'https://cafe.solutionpos.co' });
+      // No ticket is sent: the background check alone must find the unplugged printer (2 misses).
+      let trusted;
+      for (let i = 0; i < 40; i += 1) {
+        trusted = await req('GET', '/printers/status', null, { Origin: 'https://cafe.solutionpos.co' });
+        const dead = (trusted.json.printers || []).find((p) => p.printerName === 'Dead');
+        if (dead && dead.state === 'offline') break;
+        await sleep(500);
+      }
       const by = Object.fromEntries((trusted.json.printers || []).map((p) => [p.printerName, p]));
       check('idle unplugged printer shows offline (no order sent)', by.Dead && by.Dead.state === 'offline', by.Dead && by.Dead.reason);
       check('connected printers show online', by.Kitchen && by.Kitchen.state === 'online' && by.Receipt.state === 'online');

@@ -1,0 +1,69 @@
+# Publishes a new version of the print agent.
+#
+#   1. bump "version" in package.json and commit
+#   2. git tag v2.2.1 && git push origin v2.2.1
+#
+# This builds SoftwariPrintAgentSetup.exe, signs update.json with the UPDATE_SIGNING_KEY secret and
+# publishes a release. Every installed PC picks the new version up within 6 hours (signed, silent).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.14.0'
+
+      - name: Tag must match package.json version
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          if [ "v${VERSION}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::package.json version is ${VERSION} but the tag is ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Check signing key is configured
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "::error::Add the UPDATE_SIGNING_KEY secret (Settings > Secrets and variables > Actions)"
+            exit 1
+          fi
+
+      - name: Build Windows installer
+        run: node build/build-win.js --target=win-x64 --out=dist
+
+      - name: Sign update manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          node build/make-manifest.js --version="${VERSION}" --out=dist \
+            --file="windows-x64=dist/SoftwariPrintAgentSetup.exe=https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/SoftwariPrintAgentSetup.exe"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > dist/notes.md <<EOF
+          ## Softwari Print Agent ${VERSION}
+
+          Installed PCs update themselves automatically within 6 hours (signed update, no prompts).
+
+          **New installation:** download SoftwariPrintAgentSetup.zip, extract, run SoftwariPrintAgentSetup.exe and click Yes.
+          Silent install: \`SoftwariPrintAgentSetup.exe /S\`
+          EOF
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/SoftwariPrintAgentSetup.exe dist/SoftwariPrintAgentSetup.zip dist/update.json dist/update.json.sig \
+            --title "Softwari Print Agent ${VERSION}" --notes-file dist/notes.md

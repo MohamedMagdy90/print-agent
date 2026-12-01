@@ -65,6 +65,10 @@ function start(opts) {
     sock.on('error', () => {});
     sock.on('end', () => {
       const buf = Buffer.concat(chunks);
+      if (!buf.length) {
+        sock.end(); // health check (connect + close): real printers print nothing either
+        return;
+      }
       const d = decode(buf);
       n += 1;
       const png = toPng(d.rasters);

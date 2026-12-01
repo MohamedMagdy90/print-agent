@@ -9,7 +9,8 @@
  */
 const http = require('node:http');
 const { spawn } = require('node:child_process');
-const { roleCommand, killTree, IS_WIN, VERSION, PRODUCT } = require('./env');
+const path = require('node:path');
+const { roleCommand, killTree, IS_WIN, VERSION, PRODUCT, MAIN_JS, isSea } = require('./env');
 const { createLogger } = require('./log');
 const config = require('./config');
 
@@ -22,7 +23,7 @@ function run() {
   const log = createLogger('supervisor', { echo: Boolean(process.stdout && process.stdout.isTTY) });
   const cfg = config.load(log);
   const startedAt = Date.now();
-  const state = { pid: process.pid, startedAt, agentPid: null, agentStartedAt: 0, restarts: 0, lastExit: null, lastBeat: 0, rss: 0, bound: false };
+  const state = { pid: process.pid, version: VERSION, startedAt, agentPid: null, agentStartedAt: 0, restarts: 0, lastExit: null, lastBeat: 0, rss: 0, bound: false, busy: false };
   let child = null;
   let stopping = false;
   let restartTimer = null;
@@ -99,6 +100,7 @@ function run() {
       state.lastBeat = Date.now();
       state.rss = msg.rss || 0;
       state.bound = Boolean(msg.bound);
+      state.busy = Boolean(msg.busy);
     });
     me.on('error', (error) => log.error('agent process error:', error.message));
     me.on('exit', (code, signal) => {
@@ -156,10 +158,69 @@ function run() {
   process.on('SIGINT', stopAll);
   process.on('SIGTERM', stopAll);
 
-  // Single instance + tiny status endpoint for support tools.
+  /**
+   * After an update: stop the agent, release the single-instance port and start a fresh supervisor
+   * from the new program file. On Windows it is launched through explorer.exe, so it runs as the
+   * signed-in user outside this process's job object (which is about to close). If that ever fails,
+   * the scheduled task starts the supervisor again within a minute.
+   */
+  let handingOver = false;
+  function handover() {
+    if (handingOver) return;
+    handingOver = true;
+    stopping = true;
+    log.info('handing over to the updated version');
+    const launchSuccessor = () => {
+      try {
+        if (IS_WIN && isSea()) {
+          const exe = path.join(path.dirname(process.execPath), 'SoftwariPrintAgent.exe');
+          spawn('explorer.exe', [exe], { detached: true, stdio: 'ignore' }).unref();
+        } else {
+          const args = isSea() ? [] : [MAIN_JS];
+          spawn(process.execPath, args, { detached: true, stdio: 'ignore', env: process.env }).unref();
+        }
+      } catch (error) {
+        log.error('could not start the new supervisor (the scheduled task will):', error.message);
+      }
+      setTimeout(() => process.exit(0), 500);
+    };
+    const release = () => control.close(() => launchSuccessor());
+    if (!child) return release();
+    const pid = child.pid;
+    child.once('exit', release);
+    try {
+      child.send({ t: 'shutdown' });
+    } catch (e) {
+      /* ignore */
+    }
+    setTimeout(() => {
+      if (state.agentPid === pid) killTree(pid);
+    }, 6000);
+  }
+
+  // Single instance + tiny control endpoint (status for support tools, restart/handover for the updater).
   const control = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({ product: PRODUCT, version: VERSION, role: 'supervisor', supervisor: state, uptimeMs: Date.now() - startedAt, agentAlive: Boolean(child) }));
+    const reply = (code, obj) => {
+      res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(obj));
+    };
+    if (req.method === 'POST' && req.url === '/handover') {
+      reply(200, { ok: true });
+      setTimeout(handover, 100);
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/restart-agent') {
+      reply(200, { ok: true });
+      if (child) {
+        try {
+          child.send({ t: 'shutdown' });
+        } catch (e) {
+          /* ignore */
+        }
+      }
+      return;
+    }
+    reply(200, { product: PRODUCT, version: VERSION, role: 'supervisor', supervisor: state, uptimeMs: Date.now() - startedAt, agentAlive: Boolean(child) });
   });
   control.on('error', (error) => {
     if (error.code === 'EADDRINUSE') process.exit(0); // another supervisor already runs on this PC

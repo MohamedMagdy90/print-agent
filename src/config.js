@@ -52,6 +52,8 @@ const DEFAULTS = {
   networkPrinters: [],
   /** Quiet restart once a day (03:00-05:00) when idle. */
   maintenanceRestart: true,
+  /** Signed automatic updates (checked by the SYSTEM updater task every 6 h). */
+  updates: { enabled: true },
 };
 
 const PRINTER_DEFAULTS = {
