@@ -176,10 +176,11 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
     if (p.shared || /^\\\\\\\\/.test(p.name)) return '<span class="badge">Shared</span>';
     return '<span class="badge">'+esc(p.port || 'Local')+'</span>';
   }
+  function isDown(p){ return (p.health && p.health.state === 'offline') || (p.lane && p.lane.down) || p.down; }
   function health(p){
-    if (p.lane && p.lane.down) return '<span class="badge bad"><span class="dot bad"></span>Offline</span>';
-    if (p.down) return '<span class="badge bad"><span class="dot bad"></span>'+esc(p.statusText||'Offline')+'</span>';
+    if (isDown(p)) return '<span class="badge bad"><span class="dot bad"></span>Offline</span>';
     if (p.lane && p.lane.busy) return '<span class="badge warn"><span class="dot warn"></span>Printing</span>';
+    if (p.health && p.health.state === 'unknown') return '<span class="badge"><span class="dot"></span>Checking</span>';
     return '<span class="badge ok"><span class="dot ok"></span>Ready</span>';
   }
   function renderPrinters(s){
@@ -188,9 +189,10 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
     if (!list.length){ $('printers').innerHTML = '<div class="empty">No printers found on this PC.<br>Install the printer in Windows, or add a network printer below.</div>'; return; }
     $('printers').innerHTML = list.map(function(p){
       var st = (p.lane && p.lane.stats) || {};
-      var err = (p.lane && p.lane.down && p.lane.downReason) ? p.lane.downReason : '';
+      var err = isDown(p) ? ((p.health && p.health.reason) || (p.lane && p.lane.downReason) || p.statusText || 'Printer is not answering') : '';
+      if (err && p.health && p.health.since) err += ' - since ' + time(p.health.since);
       var route = p.profile.mode==='escpos' ? (p.profile.ip ? 'direct '+p.profile.ip+':'+p.profile.tcpPort : 'Windows queue (raw)') : 'Windows driver';
-      return '<div class="ticket'+((p.lane&&p.lane.down)||p.down?' down':'')+'" data-name="'+esc(p.name)+'">'+
+      return '<div class="ticket'+(isDown(p)?' down':'')+'" data-name="'+esc(p.name)+'">'+
         '<div class="t-top"><div class="t-name">'+esc(p.name)+(p.isDefault?' <span class="badge">default</span>':'')+'</div>'+health(p)+'</div>'+
         '<div class="meta">'+
           '<div><span>Connection</span><span>'+conn(p)+'</span></div>'+
@@ -242,7 +244,7 @@ details summary{cursor:pointer;font:600 12px/1 var(--display);letter-spacing:.12
     $('rend').textContent = r.state === 'ready' ? 'Ready' : r.state === 'starting' ? 'Starting' : (r.lastError ? 'Problem' : 'Idle');
     var spoolHeals = s.spooler ? (s.spooler.printers||[]).reduce(function(n,w){return n+w.crashes+w.timeouts;},0) : 0;
     $('heals').textContent = String((r.crashes||0)+(r.timeouts||0)+((s.supervisor&&s.supervisor.restarts)||0)+spoolHeals);
-    var down = (s.printers||[]).filter(function(p){ return (p.lane&&p.lane.down)||p.down; });
+    var down = (s.printers||[]).filter(isDown);
     var dot=$('odot'), txt=$('otext');
     if (r.lastError && r.state !== 'ready' && r.starts > 1) { dot.className='dot bad'; txt.textContent='Renderer problem'; }
     else if (down.length) { dot.className='dot bad'; txt.textContent = down.length+' printer'+(down.length>1?'s':'')+' offline'; }

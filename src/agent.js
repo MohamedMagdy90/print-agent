@@ -10,6 +10,7 @@ const config = require('./config');
 const { PrinterRegistry } = require('./printers');
 const { LaneManager } = require('./lanes');
 const { Renderer, Executor } = require('./printJob');
+const { HealthMonitor } = require('./health');
 const { createHttpServer, statusFor, HttpError } = require('./http');
 
 const EXIT_RESTART = 75;
@@ -94,6 +95,8 @@ function run() {
     },
   });
 
+  const health = new HealthMonitor({ registry, lanes, log });
+
   async function resolvePrinter(name) {
     if (!name || typeof name !== 'string') throw new HttpError(400, 'No printer given');
     const desc = await registry.findOrRefresh(name);
@@ -169,7 +172,13 @@ function run() {
   function printerView(desc) {
     const profile = registry.profile(desc, {});
     const lane = lanes.get(desc.name);
-    return Object.assign({}, desc, { ip: profile.ip, profile, settings: config.printerSettings(desc.name), lane: lane ? lane.info() : null });
+    return Object.assign({}, desc, {
+      ip: profile.ip,
+      profile,
+      settings: config.printerSettings(desc.name),
+      lane: lane ? lane.info() : null,
+      health: health.of(desc),
+    });
   }
 
   async function admin(action, body) {
@@ -239,6 +248,31 @@ function run() {
         connection: p.source === 'network' || registry.profile(p, {}).ip ? 'network' : 'local',
       }));
     },
+    /** Per-printer health for the POS Print Settings page. Details only for trusted POS sites. */
+    printerHealth: async (trusted) => ({
+      status: 'success',
+      ok: true,
+      agent: PRODUCT,
+      version: VERSION,
+      checkedAt: Date.now(),
+      printers: registry.all().map((d) => {
+        const h = health.of(d);
+        const lane = lanes.get(d.name);
+        const prof = registry.profile(d, {});
+        const base = { printerName: d.name, state: h.state };
+        if (!trusted) return base;
+        return Object.assign(base, {
+          reason: h.reason || '',
+          since: h.since || null,
+          connection: d.source === 'network' || prof.ip ? 'network' : /^usb/i.test(d.port || '') ? 'usb' : d.shared ? 'shared' : 'local',
+          mode: prof.mode,
+          paperMm: prof.paperMm,
+          printed: lane ? lane.stats.ok : 0,
+          failed: lane ? lane.stats.failed : 0,
+          lastPrintedAt: lane ? lane.stats.lastOkAt || null : null,
+        });
+      }),
+    }),
     print,
     openDrawer,
     admin,
@@ -297,6 +331,7 @@ function run() {
       // IPv6 loopback too, so "localhost" never waits on a failed ::1 attempt.
       if (!config.get().listenLan) listenOn('::1').catch(() => {});
       registry.start();
+      health.start();
       renderer.warm();
     } catch (error) {
       servers.splice(0).forEach((s) => s.close());

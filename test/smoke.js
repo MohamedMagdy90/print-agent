@@ -166,6 +166,22 @@ async function main() {
       console.log(`sample: ${k1 && k1.file}`);
     }
 
+    if (phase === 'health') {
+      // No ticket is sent: the background check alone must find the unplugged printer.
+      await sleep(6000);
+      const trusted = await req('GET', '/printers/status', null, { Origin: 'https://cafe.solutionpos.co' });
+      const by = Object.fromEntries((trusted.json.printers || []).map((p) => [p.printerName, p]));
+      check('idle unplugged printer shows offline (no order sent)', by.Dead && by.Dead.state === 'offline', by.Dead && by.Dead.reason);
+      check('connected printers show online', by.Kitchen && by.Kitchen.state === 'online' && by.Receipt.state === 'online');
+      check('POS site gets details (connection, mode)', by.Kitchen && by.Kitchen.connection === 'network' && by.Kitchen.mode === 'escpos');
+      const other = await req('GET', '/printers/status', null, { Origin: 'https://random.example' });
+      const any = (other.json.printers || [])[0] || {};
+      check('unknown sites get names + state only', any.state && any.reason === undefined && any.connection === undefined);
+      const t = Date.now();
+      const r = await req('POST', '/print', { printer: 'Dead', inv_no: 'X', data: kot(9) });
+      check('order to known-offline printer fails instantly', r.status === 503 && Date.now() - t < 300, `${Date.now() - t} ms`);
+    }
+
     if (phase === 'recovery') {
       const st = await req('GET', '/api/status', null, ADMIN);
       process.kill(st.json.renderer.pid, 'SIGKILL');

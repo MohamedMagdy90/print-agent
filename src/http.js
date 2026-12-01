@@ -140,6 +140,11 @@ function createHttpServer(app) {
     if (method === 'GET' && path === '/getprinters') {
       return send(req, res, 200, { status: 'success', ok: true, data: await app.printersForPos() });
     }
+    if (method === 'GET' && (path === '/printers/status' || path === '/printerstatus')) {
+      const origin = req.headers.origin || '';
+      const trusted = !origin || isOwnOrigin(origin) || originMatches(origin, config.get().drawerOrigins);
+      return send(req, res, 200, await app.printerHealth(trusted));
+    }
     if (method === 'POST' && path === '/print') {
       const body = parseJson(await readBody(req));
       const { status, payload } = await app.print(body, { origin: req.headers.origin || '' });
