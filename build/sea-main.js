@@ -517,8 +517,10 @@ async function install() {
       const tmpExe = `${targetExe}.new`;
       fs.copyFileSync(exe, tmpExe);
       setSubsystem(tmpExe, 2); // runs without a console window
-      fs.rmSync(targetExe, { force: true });
-      fs.renameSync(tmpExe, targetExe);
+      // A program file that is still running can be renamed on Windows (not deleted): move it aside
+      // (removed by a later cleanup), then put the new one in place - with retries for scanners.
+      if (fs.existsSync(targetExe)) ad.renameRetry(targetExe, `${targetExe}.old-${Date.now()}`);
+      ad.renameRetry(tmpExe, targetExe);
       return `v${version}`;
     });
 

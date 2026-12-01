@@ -2,11 +2,11 @@
 /**
  * Damaged-install test (packaged builds, NO NODE_PATH - the agent must find its own libraries).
  *
- *   node test/repair-test.js <2.2.0 binary> <2.2.2 binary>
+ *   node test/repair-test.js <2.2.0 binary> <2.2.3 binary>
  *
  *  1. The field case: 2.2.0 installed, its node_modules gone -> the 2.2.0 updater installs 2.2.2
  *     into a fresh folder, the agent switches by itself and its renderer works again.
- *  2. 2.2.2 damaged the same way -> the agent reports it; the updater repairs it with the SAME
+ *  2. 2.2.3 damaged the same way -> the agent reports it; the updater repairs it with the SAME
  *     version into a fresh folder (the damaged one is never written to).
  *  3. Startup fallback: current.txt points to a damaged copy while a complete one exists -> the
  *     program starts from the complete one.
@@ -114,23 +114,23 @@ async function main() {
     const s0 = await waitFor(async () => { const s = await status(); return s && s.logs.some((l) => /Cannot find module 'pngjs'/.test(l.text)) ? s : null; }, 40000);
     check('reproduced: 2.2.0 without node_modules -> "Cannot find module pngjs"', Boolean(s0));
 
-    publish('2.2.2', NEW);
+    publish('2.2.3', NEW);
     const code1 = await runUpdater();
-    const s1 = await waitFor(async () => { const s = await status(); return s && s.agent.version === '2.2.2' && s.renderer.state === 'ready' ? s : null; }, 60000);
-    check('2.2.0 updater installs 2.2.2 and the agent switches by itself', code1 === 0 && s1, `exit ${code1}, folders: ${appFolders().join(', ')}`);
+    const s1 = await waitFor(async () => { const s = await status(); return s && s.agent.version === '2.2.3' && s.renderer.state === 'ready' ? s : null; }, 60000);
+    check('2.2.0 updater installs 2.2.3 and the agent switches by itself', code1 === 0 && s1, `exit ${code1}, folders: ${appFolders().join(', ')}`);
     check('renderer works again (libraries found)', s1 && s1.renderer.state === 'ready');
-    check('2.2.2 reports a complete installation', s1 && s1.install && s1.install.missing.length === 0, s1 && JSON.stringify(s1.install));
+    check('2.2.3 reports a complete installation', s1 && s1.install && s1.install.missing.length === 0, s1 && JSON.stringify(s1.install));
     await sleep(1500);
     await runUpdater(); // routine check from 2.2.2: up to date, tidies damaged leftovers
     check('damaged 2.2.0 folder removed by the next routine check', !appFolders().includes('app-2.2.0'), appFolders().join(', '));
 
-    // ---- 2. same-version repair: 2.2.2 loses its node_modules
+    // ---- 2. same-version repair: 2.2.3 loses its node_modules
     const cur2 = current();
     fs.rmSync(path.join(inst, cur2, 'node_modules'), { recursive: true, force: true });
     spawnSync('pkill', ['-f', `${root}.*--role=agent`]); // supervisor restarts the agent from the damaged copy
     const s2 = await waitFor(async () => { const s = await status(); return s && s.install && s.install.missing.length ? s : null; }, 30000);
-    check('damaged 2.2.2 is detected and reported by the agent', s2 && s2.logs.some((l) => /installation is damaged/.test(l.text)), s2 && s2.install.missing.join(', '));
-    publish('2.2.2', NEW);
+    check('damaged 2.2.3 is detected and reported by the agent', s2 && s2.logs.some((l) => /installation is damaged/.test(l.text)), s2 && s2.install.missing.join(', '));
+    publish('2.2.3', NEW);
     const code2 = await runUpdater();
     const s3 = await waitFor(async () => { const s = await status(); return s && s.install && s.install.missing.length === 0 && s.renderer.state === 'ready' ? s : null; }, 60000);
     check('same-version repair installs a fresh complete copy', code2 === 0 && s3 && current() !== cur2, `${cur2} -> ${current()}, exit ${code2}`);
@@ -141,9 +141,9 @@ async function main() {
     await waitFor(async () => !(await status()) && !(await fetch(`http://127.0.0.1:${CONTROL}/`).then(() => true, () => false)), 15000);
     await sleep(1500);
     const good = current();
-    fs.cpSync(path.join(inst, good), path.join(inst, 'app-2.2.2-damaged'), { recursive: true });
-    fs.rmSync(path.join(inst, 'app-2.2.2-damaged', 'node_modules'), { recursive: true, force: true });
-    fs.writeFileSync(path.join(inst, 'current.txt'), 'app-2.2.2-damaged');
+    fs.cpSync(path.join(inst, good), path.join(inst, 'app-2.2.3-damaged'), { recursive: true });
+    fs.rmSync(path.join(inst, 'app-2.2.3-damaged', 'node_modules'), { recursive: true, force: true });
+    fs.writeFileSync(path.join(inst, 'current.txt'), 'app-2.2.3-damaged');
     startSupervisor();
     const s4 = await waitFor(async () => { const s = await status(); return s && s.renderer.state === 'ready' ? s : null; }, 60000);
     const last = s4 || (await status());

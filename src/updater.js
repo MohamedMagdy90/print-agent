@@ -295,8 +295,8 @@ async function apply(dir, state, manifest, entry, repair) {
   fs.copyFileSync(file, fresh);
   if (IS_WIN) setGuiSubsystem(fresh);
   else fs.chmodSync(fresh, 0o755);
-  if (previousExe) fs.renameSync(exe, previousExe);
-  fs.renameSync(fresh, exe);
+  if (previousExe) appdirs.renameRetry(exe, previousExe);
+  appdirs.renameRetry(fresh, exe);
 
   state.pending = {
     version,

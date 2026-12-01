@@ -23,6 +23,28 @@ const POINTER = 'current.txt';
 /** Libraries every role needs (spooler: koffi, renderer: pngjs + puppeteer-core). */
 const REQUIRED_PACKAGES = ['koffi', 'pngjs', 'puppeteer-core'];
 
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * fs.renameSync with retries. Right after many files are written, Windows Defender (or another
+ * scanner/indexer) briefly holds them open and Windows refuses to move the folder (EPERM/EBUSY).
+ * Waits up to ~15 s in total.
+ */
+function renameRetry(from, to, attempts) {
+  const max = attempts || 12;
+  for (let i = 1; ; i += 1) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      if (i >= max || !['EPERM', 'EBUSY', 'EACCES', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+      sleepSync(Math.min(250 * i, 2000));
+    }
+  }
+}
+
 function koffiNativeDir() {
   const plat = process.platform === 'win32' ? 'win32' : process.platform;
   return `${plat}_${process.arch}`;
@@ -87,7 +109,7 @@ function currentName(installDir) {
 function setCurrent(installDir, name) {
   const file = path.join(installDir, POINTER);
   fs.writeFileSync(`${file}.tmp`, name);
-  fs.renameSync(`${file}.tmp`, file);
+  renameRetry(`${file}.tmp`, file);
 }
 
 /**
@@ -99,8 +121,14 @@ function place(installDir, stagedAppDir, version) {
   if (missing.length) throw new Error(`the new copy is incomplete (missing ${missing.join(', ')}); nothing was changed`);
   let name = `app-${version}`;
   if (fs.existsSync(path.join(installDir, name))) name = `app-${version}-${Date.now().toString(36)}`;
-  fs.renameSync(stagedAppDir, path.join(installDir, name));
   const placed = path.join(installDir, name);
+  try {
+    renameRetry(stagedAppDir, placed);
+  } catch (error) {
+    // still locked by a scanner: copy instead (the copy is verified below like a move)
+    fs.rmSync(placed, { recursive: true, force: true });
+    fs.cpSync(stagedAppDir, placed, { recursive: true });
+  }
   const after = missingFiles(placed);
   if (after.length) throw new Error(`the new copy is incomplete after moving it (missing ${after.join(', ')})`);
   return name;
@@ -180,4 +208,4 @@ function bestAppDir(installDir) {
   return best || path.join(installDir, cur);
 }
 
-module.exports = { APP_DIR_RE, missingFiles, isComplete, versionOf, cmpVersion, currentName, setCurrent, place, retire, cleanup, tidy, bestAppDir };
+module.exports = { renameRetry, APP_DIR_RE, missingFiles, isComplete, versionOf, cmpVersion, currentName, setCurrent, place, retire, cleanup, tidy, bestAppDir };
