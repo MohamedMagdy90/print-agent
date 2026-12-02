@@ -1,0 +1,251 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { DirectPrintClient, JobJournal, validateJob, STAGING_ORIGIN } = require('../src/directPrint');
+const { LaneManager } = require('../src/lanes');
+const credentials = { device_id: 'device_12345678', device_token: 'test_device_token_12345678901234567890', room: '1staging-erp.softwari.com', label: 'Till 1' };
+const log = { info() {}, warn() {}, error() {} };
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
+function job(id = 'ticket_12345678', patch = {}) {
+  const now = Date.now();
+  return { id, created_at: now, expires_at: now + 120000, payload: { printer: 'Kitchen', data: '<p>شاورما 2</p>', type: 'html', inv_no: 'KOT-1' }, ...patch };
+}
+function setup(t, options = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spa-direct-test-'));
+  const client = new DirectPrintClient({ dataDir: dir, log, submit: async () => ({ ok: true }), printers: async () => [{ printerName: 'Kitchen' }], ...options });
+  t.after(async () => { client.stop(); await Promise.all(client.inflight.values()); fs.rmSync(dir, { recursive: true, force: true }); });
+  return { client, dir };
+}
+async function until(check, timeout = 5000) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) { if (await check()) return; await sleep(10); }
+  assert.fail('Timed out waiting for expected direct-print state');
+}
+
+test('unpaired agents make no outbound requests', (t) => {
+  let calls = 0;
+  const { client } = setup(t, { request: async () => { calls++; throw new Error('should not connect'); } });
+  client.start();
+  assert.equal(client.info().state, 'unpaired');
+  assert.equal(calls, 0);
+});
+
+test('pairing uses pinned HTTPS origin; credentials stay private and out of status', async (t) => {
+  const calls = [];
+  const { client, dir } = setup(t, { request: async (url, options) => {
+    calls.push({ url, options });
+    if (url.endsWith('/pair')) return json(credentials);
+    return json({ job: null });
+  } });
+  await assert.rejects(client.pair('123'), /8-digit/);
+  await client.pair('12345678');
+  assert(calls.every((c) => c.url.startsWith(STAGING_ORIGIN + '/api/v1/print-agent/')));
+  assert.equal(calls[0].options.redirect, 'error');
+  assert.equal(JSON.parse(calls[0].options.body).code, '12345678');
+  assert.equal(calls[0].options.headers.Authorization, undefined);
+  await until(() => calls.some((c) => c.url.includes('/jobs/next')));
+  assert.equal(calls.find((c) => c.url.includes('/jobs/next')).options.headers.Authorization, `Bearer ${credentials.device_token}`);
+  assert.equal(JSON.stringify(client.info()).includes(credentials.device_token), false);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(dir, 'direct-print-device.json')).mode & 0o777, 0o600);
+  await assert.rejects(client.pair('12345678'), /Disconnect/);
+});
+
+test('duplicate job is printed once, including after a restart and lost acknowledgement', async (t) => {
+  let printed = 0;
+  const { client, dir } = setup(t, { submit: async () => { printed++; return { ok: true }; } });
+  client.init();
+  const ticket = job();
+  const first = await client.receive(ticket, credentials);
+  assert.equal(first.result.status, 'printed');
+  await client.receive(ticket, credentials);
+  const restored = new DirectPrintClient({ dataDir: dir, log, submit: async () => { printed++; return { ok: true }; } });
+  restored.init();
+  const duplicate = await restored.receive(ticket, credentials);
+  assert.equal(duplicate.result.status, 'printed');
+  assert.equal(duplicate.acknowledged, false);
+  assert.equal(printed, 1);
+  assert.equal(fs.readFileSync(path.join(dir, 'direct-print-journal.json'), 'utf8').includes(ticket.payload.data), false);
+});
+
+test('server cannot reuse the same ID for changed content', async (t) => {
+  const { client } = setup(t); client.init();
+  const ticket = job();
+  await client.receive(ticket, credentials);
+  await assert.rejects(client.receive({ ...ticket, payload: { ...ticket.payload, data: 'changed' } }, credentials), /reused/);
+});
+
+test('crash after durable acceptance is uncertain, not automatically reprinted', async (t) => {
+  let printed = 0;
+  const { client, dir } = setup(t, { submit: async () => { printed++; return { ok: true }; } });
+  const ticket = job();
+  const journal = new JobJournal(path.join(dir, 'direct-print-journal.json'));
+  journal.begin(credentials.device_id, ticket, validateJob(ticket).hash);
+  client.init();
+  const entry = await client.receive(ticket, credentials);
+  assert.equal(entry.result.status, 'uncertain');
+  assert.equal(entry.result.reason, 'agent_restarted');
+  assert.equal(printed, 0);
+});
+
+test('expired ticket is recorded but never sent to printer', async (t) => {
+  let printed = 0;
+  const { client } = setup(t, { submit: async () => { printed++; return { ok: true }; } }); client.init();
+  const entry = await client.receive(job(undefined, { created_at: Date.now() - 130000, expires_at: Date.now() - 10000 }), credentials);
+  assert.equal(entry.result.status, 'expired'); assert.equal(printed, 0);
+});
+
+test('invalid IDs, long lifetimes, raw printer commands and oversized tickets are rejected', () => {
+  for (const ticket of [job('../ticket'), job(123456789), job(undefined, { expires_at: Date.now() + 600000 }), job(undefined, { payload: { printer: 'Kitchen', type: 'raw', data: 'AAAA' } }), job(undefined, { payload: { printer: 'Kitchen', data: 'a'.repeat(1024 * 1024 + 1) } })]) {
+    assert.throws(() => validateJob(ticket));
+  }
+});
+
+test('queued is never mistaken for final printer success', async (t) => {
+  const { client } = setup(t, { submit: async () => ({ ok: true, queued: true }) }); client.init();
+  assert.equal((await client.receive(job(), credentials)).result.status, 'uncertain');
+});
+
+test('printer timeout is uncertain; known missing printer is failed', async (t) => {
+  const { client } = setup(t, { submit: async (p) => ({ ok: false, reason: p.printer === 'Timeout' ? 'spool_timeout' : 'not_found' }) }); client.init();
+  const a = job('ticket_timeout1'); a.payload.printer = 'Timeout';
+  assert.equal((await client.receive(a, credentials)).result.status, 'uncertain');
+  assert.equal((await client.receive(job('ticket_missing1'), credentials)).result.status, 'failed');
+});
+
+test('a failed disk write stops the ticket before printer execution', async (t) => {
+  let printed = 0;
+  const { client, dir } = setup(t, { submit: async () => { printed++; return { ok: true }; } }); client.init();
+  fs.mkdirSync(path.join(dir, 'direct-print-journal.json.tmp'));
+  await assert.rejects(client.receive(job(), credentials)); assert.equal(printed, 0);
+});
+
+test('corrupt journal blocks startup rather than losing deduplication history', (t) => {
+  const { client, dir } = setup(t);
+  fs.writeFileSync(path.join(dir, 'direct-print-device.json'), JSON.stringify(credentials));
+  fs.writeFileSync(path.join(dir, 'direct-print-journal.json'), '{bad');
+  client.start(); assert.equal(client.info().state, 'blocked');
+});
+
+test('result acknowledgement retries after server failure without a second print', async (t) => {
+  let prints = 0, acks = 0, polls = 0;
+  const ticket = job();
+  const { client } = setup(t, { retryMs: 10, submit: async () => { prints++; return { ok: true }; }, request: async (url) => {
+    if (url.endsWith('/pair')) return json(credentials);
+    if (url.includes('/result')) { acks++; return acks === 1 ? json({}, 503) : json({ ok: true }); }
+    polls++; return json({ job: polls === 1 ? ticket : null });
+  } });
+  await client.pair('12345678');
+  await until(() => acks >= 2 && client.info().pendingResults === 0);
+  assert.equal(prints, 1);
+});
+
+test('revoked credentials stop polling and do not leak tokens in errors', async (t) => {
+  const { client } = setup(t, { request: async (url) => url.endsWith('/pair') ? json(credentials) : json({}, 401) });
+  await client.pair('12345678'); await until(() => client.info().state === 'revoked');
+  assert.equal(client.running, false);
+  assert.equal(client.info().error.includes(credentials.device_token), false);
+});
+
+test('disconnection removes credentials and prevents automatic pairing on restart', async (t) => {
+  const { client, dir } = setup(t, { request: async (url) => url.endsWith('/pair') ? json(credentials) : json({ job: null }) });
+  await client.pair('12345678'); client.disconnect();
+  assert.equal(fs.existsSync(path.join(dir, 'direct-print-device.json')), false);
+  assert.equal(client.info().paired, false);
+  client.start(); assert.equal(client.info().state, 'unpaired');
+});
+
+test('independent printers continue while another ticket is slow; concurrency stays bounded', async (t) => {
+  let release; const slow = new Promise((resolve) => { release = resolve; });
+  t.after(() => release());
+  const queue = [job('ticket_slow0001'), job('ticket_fast0001')];
+  let fast = false;
+  const { client } = setup(t, { submit: async (p) => { if (p.inv_no === 'slow') await slow; else fast = true; return { ok: true }; }, request: async (url) => url.endsWith('/pair') ? json(credentials) : url.includes('/result') ? json({ ok: true }) : json({ job: queue.shift() || null }) });
+  queue[0].payload.inv_no = 'slow';
+  await client.pair('12345678'); await until(() => fast);
+  assert(client.inflight.size <= 4); release();
+});
+
+test('server expiration is enforced again at the front of the printer queue', async () => {
+  let executed = 0;
+  const lanes = new LaneManager({ log, maxQueue: () => 60, jobTtlMs: () => 120000, drawerTtlMs: () => 30000, probe: async () => ({ ok: true }), execute: async () => { executed++; }, onResult() {} });
+  const result = await lanes.lane('Kitchen').submit({ id: 1, kind: 'text', expiresAt: Date.now() - 1 });
+  assert.equal(result.reason, 'expired'); assert.equal(executed, 0);
+});
+
+test('four-job concurrency cap is enforced even with a backlog', async (t) => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const queue = Array.from({ length: 8 }, (_, i) => job(`ticket_burst_${i}`));
+  let started = 0;
+  const { client } = setup(t, { submit: async () => { started++; await gate; return { ok: true }; }, request: async (url) => url.endsWith('/pair') ? json(credentials) : url.includes('/result') ? json({ ok: true }) : json({ job: queue.shift() || null }) });
+  try {
+    await client.pair('12345678'); await until(() => started === 4);
+    await sleep(50); assert.equal(started, 4); assert.equal(client.inflight.size, 4);
+  } finally { release(); }
+});
+
+test('saved pairing resumes after restart without a cashier session', async (t) => {
+  let polls = 0;
+  const { client, dir } = setup(t, { request: async (url, options) => {
+    assert(url.includes('/jobs/next')); assert.equal(options.headers.Authorization, `Bearer ${credentials.device_token}`);
+    polls++; return json({ job: null });
+  } });
+  fs.writeFileSync(path.join(dir, 'direct-print-device.json'), JSON.stringify(credentials));
+  client.start(); await until(() => polls > 0);
+  assert.equal(client.info().paired, true);
+});
+
+test('real TCP output via independent queues receives a remote ticket once without a POS tab', async (t) => {
+  const net = require('node:net');
+  const { sendTcp } = require('../src/transport/tcp');
+  const received = [];
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    const chunks = [];
+    socket.on('data', (chunk) => chunks.push(chunk));
+    socket.on('end', () => { if (chunks.length) received.push(Buffer.concat(chunks).toString()); });
+    socket.on('close', () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { for (const socket of sockets) socket.destroy(); await new Promise((resolve) => server.close(resolve)); });
+  const lanes = new LaneManager({ log, maxQueue: () => 60, jobTtlMs: () => 120000, drawerTtlMs: () => 30000, onResult() {}, probe: async () => ({ ok: true }), execute: (j) => sendTcp({ host: '127.0.0.1', port: server.address().port, data: Buffer.from(j.text) }) });
+  const { client } = setup(t, { submit: (p, ctx) => lanes.lane(p.printer).submit({ id: p.inv_no, kind: 'text', text: p.data, expiresAt: ctx.expiresAt }) });
+  client.init(); const ticket = job();
+  ticket.payload.type = 'text'; ticket.payload.data = 'KOT 10: 2 shawarma';
+  assert.equal((await client.receive(ticket, credentials)).result.status, 'printed');
+  await client.receive(ticket, credentials);
+  await until(() => received.length === 1);
+  assert.deepEqual(received, ['KOT 10: 2 shawarma']);
+});
+
+test('pairing HTTP endpoint rejects cross-origin and rebinding requests, accepts local admin', async (t) => {
+  const cfg = require('../src/config').get();
+  const oldPort = cfg.port;
+  let changes = 0;
+  const { createHttpServer } = require('../src/http');
+  const app = { log, admin: async () => { changes++; return {}; } };
+  const server = createHttpServer(app).makeServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  cfg.port = server.address().port;
+  t.after(async () => { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); cfg.port = oldPort; });
+  const post = (headers) => new Promise((resolve, reject) => {
+    // fetch normalizes Host; use raw HTTP to actually send the rebinding hostname under test.
+    const request = require('node:http').request({ hostname: '127.0.0.1', port: cfg.port, path: '/api/direct-pair', method: 'POST', headers: { 'Content-Type': 'application/json', ...headers } }, (response) => {
+      response.resume();
+      response.on('end', () => resolve({ status: response.statusCode }));
+    });
+    request.on('error', reject);
+    request.end('{}');
+  });
+  assert.equal((await post({ 'X-Agent-Admin': '1', Origin: 'https://untrusted.example' })).status, 403);
+  assert.equal((await post({ 'X-Agent-Admin': '1', Host: `rebind.example:${cfg.port}` })).status, 403);
+  assert.equal((await post({})).status, 403);
+  assert.equal(changes, 0);
+  assert.equal((await post({ 'X-Agent-Admin': '1' })).status, 200);
+  assert.equal(changes, 1);
+});

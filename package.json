@@ -5,16 +5,23 @@
   "description": "Softwari local print agent for Windows: per-printer queues, crash isolation, self-healing supervisor.",
   "main": "src/main.js",
   "license": "UNLICENSED",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "start": "node src/main.js",
     "agent": "node src/main.js --role=agent",
     "fake-printer": "node test/fake-printer.js",
-    "test:smoke": "node test/smoke.js"
+    "test:smoke": "node test/smoke.js",
+    "test:direct": "node --test test/direct-print.js",
+    "lint": "biome lint --only=correctness/noUndeclaredVariables --only=correctness/noUnreachable src test"
   },
   "dependencies": {
     "koffi": "2.16.4",
     "pngjs": "7.0.0",
     "puppeteer-core": "24.43.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.3.8"
   }
 }

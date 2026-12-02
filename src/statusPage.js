@@ -20,6 +20,7 @@ function renderStatusPage(meta) {
   --mono:"Cascadia Mono","Cascadia Code",Consolas,"SF Mono",monospace;
 }
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 html{background:var(--paper)}
 body{margin:0;color:var(--ink);font:14px/1.45 var(--body);background-image:radial-gradient(rgba(23,22,15,.035) 1px,transparent 1px);background-size:4px 4px}
 .wrap{max-width:1180px;margin:0 auto;padding:28px 22px 60px}
@@ -101,6 +102,7 @@ ol.steps{margin:10px 0 0 20px;padding-left:18px;font:13px/1.55 var(--body)}
 ol.steps li{margin:4px 0}
 ol.steps b{font-weight:600}
 @media (max-width:760px){.two{grid-template-columns:1fr}.controls{grid-template-columns:1fr 1fr}.facts{flex-wrap:wrap}h1{font-size:28px}}
+@media (max-width:480px){.grid{grid-template-columns:minmax(0,1fr)}.sec-h{align-items:flex-start;flex-wrap:wrap}h2 em{display:block;margin:7px 0 0}.wrap{padding:20px 14px 40px}.v-h{flex-wrap:wrap}.v-host{max-width:100%;margin-left:20px}.meta span:last-child{max-width:60%}}
 </style>
 </head>
 <body>
@@ -119,6 +121,20 @@ ol.steps b{font-weight:600}
   <section>
     <div class="sec-h"><h2>Printers<em id="pcount"></em></h2><button class="ghost" data-act="refresh">Re-scan printers</button></div>
     <div class="grid intro" id="printers"><div class="empty">Looking for printers…</div></div>
+  </section>
+
+  <section aria-labelledby="direct-title">
+    <div class="sec-h"><h2 id="direct-title">Direct printing<em>staging preview · not released</em></h2><span class="badge warn">Opt-in only</span></div>
+    <div class="panel">
+      <div id="direct-status"><span class="muted">Checking connection…</span></div>
+      <p class="hint">Connects this agent directly to staging, without keeping a POS tab open. Requires the matching server and POS changes; these have not been deployed. Existing local printing is unchanged.</p>
+      <div class="row" id="direct-pair-controls" style="margin-top:14px">
+        <label class="f" style="max-width:240px" for="direct-code">Staging pairing code<input id="direct-code" type="text" inputmode="numeric" autocomplete="off" maxlength="8" placeholder="8 digits from staging POS" aria-describedby="direct-help"></label>
+        <button data-act="direct-pair">Connect this PC</button>
+      </div>
+      <p class="hint" id="direct-help">When server setup is ready, create a single-use code in staging POS Print Settings. Never enter a password here. This preview cannot connect to production.</p>
+      <div class="actions" id="direct-disconnect-controls" hidden><button class="ghost" data-act="direct-disconnect">Disconnect this PC</button></div>
+    </div>
   </section>
 
   <section>
@@ -239,7 +255,7 @@ ol.steps b{font-weight:600}
     setHtml('origins', (s.drawerOrigins||[]).map(function(o){ return '<li><span>'+esc(o)+'</span><button class="x" data-act="rm-origin" data-origin="'+esc(o)+'">remove</button></li>'; }).join('') || '<li class="muted">No sites allowed</li>');
     var b = s.blockedOrigins || [];
     setHtml('blocked', b.length ? '<p class="hint" style="color:var(--bad)">Blocked attempts:</p><ul class="list">'+b.map(function(x){
-      return '<li><span>'+esc(x.origin)+' <span class="muted">×'+x.count+'</span></span><button class="ghost" data-act="allow-origin" data-origin="'+esc(x.origin)+'">Allow</button></li>'; }).join('')+'</ul>' : '');
+      return '<li><span>'+esc(x.origin)+' <span class="muted">×'+esc(x.count)+'</span></span><button class="ghost" data-act="allow-origin" data-origin="'+esc(x.origin)+'">Allow</button></li>'; }).join('')+'</ul>' : '');
   }
   // The POS polls GET /getPrinters every 60 s only while this PC is its print station (tabs in the
   // background can stretch that to ~2 min), so a recent poll = "phones' orders reach this PC".
@@ -256,7 +272,7 @@ ol.steps b{font-weight:600}
   function renderPos(s){
     var now = s.now || Date.now(), list = s.sites || [];
     if (!list.length) {
-      setHtml('pos', '<div class="site">' + verdict('bad', 'No POS has contacted this agent yet', 'Until it does, phone and tablet orders cannot print on this PC ("No print station is online").') + steps([
+      setHtml('pos', '<div class="site">' + verdict('bad', 'No POS has contacted this agent yet', 'Browser-routed phone and tablet orders need the POS open on this PC. Direct printing has its own connection status above.') + steps([
         'Open the POS in <b>Chrome</b> or <b>Edge</b> on this PC and sign in (not in an incognito/InPrivate window).',
         LNA_STEP
       ]) + '</div>');
@@ -265,7 +281,7 @@ ol.steps b{font-weight:600}
     setHtml('pos', list.map(function(x){
       var h = host(x.origin), station = x.list && now - x.list < STATION_MS, out;
       if (station) {
-        out = verdict('ok', 'Print station: online', 'This PC receives the phone and tablet orders of this POS. Keep the POS open (it can be minimized).', h);
+        out = verdict('ok', 'POS is checking this agent', 'Local communication is working. Server registration is confirmed in POS Print Settings, not by this local check. Keep the POS open unless direct printing above is connected.', h);
       } else if (x.lists > 1) {
         out = verdict('bad', 'Print station stopped checking in', 'Last check-in ' + ago(now, x.list) + '. The POS tab was closed, put to sleep by the browser, or lost its internet connection.', h) + steps([
           'Open the POS again on this PC and keep it open (minimized is fine).',
@@ -289,11 +305,42 @@ ol.steps b{font-weight:600}
         '</div>';
     }).join(''));
   }
+  function renderDirect(s){
+    var d = s.direct || {state:'unpaired'};
+    var state = typeof d.state === 'string' ? d.state : 'unpaired';
+    var online = state === 'online';
+    var labels = {
+      unpaired:'Not connected',
+      pairing:'Connecting this PC…',
+      connecting:'Connecting to staging…',
+      online:'Connected to staging',
+      reconnecting:'Connection interrupted · retrying',
+      revoked:'Pairing refused or revoked',
+      blocked:'Direct printing stopped safely'
+    };
+    var kind = online ? 'ok' : (state === 'blocked' || state === 'revoked') ? 'bad' : 'warn';
+    var text = online
+      ? 'The agent is receiving jobs from staging directly. A POS browser tab is not needed for these jobs.'
+      : 'Local printing still works. Phone orders continue to use the existing POS-tab route until the complete staging integration is enabled.';
+    var out = verdict(kind, Object.prototype.hasOwnProperty.call(labels, state) ? labels[state] : 'Not connected', text);
+    if (d.paired) {
+      out += '<div class="meta"><div><span>Station</span><span>'+esc(d.label || '-')+'</span></div><div><span>POS room</span><span>'+esc(d.room || '-')+'</span></div><div><span>Active tickets</span><span>'+esc(d.activeJobs || 0)+'</span></div><div><span>Results awaiting confirmation</span><span>'+esc(d.pendingResults || 0)+'</span></div></div>';
+    }
+    if (d.error) out += '<p class="err" style="margin-top:12px">'+esc(d.error)+'</p>';
+    if (d.lastResult) {
+      var resultId = d.lastResult.id == null ? '-' : d.lastResult.id;
+      var resultStatus = d.lastResult.status == null ? '-' : d.lastResult.status;
+      out += '<p class="hint">Last ticket: '+esc(resultId)+' · '+esc(resultStatus)+(resultStatus === 'uncertain' ? ' — check the printer before manually reprinting.' : '')+'</p>';
+    }
+    setHtml('direct-status', out);
+    $('direct-pair-controls').hidden = !!d.paired;
+    $('direct-disconnect-controls').hidden = !d.paired;
+  }
   function renderJobs(s){
     var jobs = s.recentJobs || [], ok = jobs.filter(function(j){return j.ok;}).length;
     $('jobsum').textContent = jobs.length ? ok + ' / ' + jobs.length + ' succeeded' : '';
     setHtml('jobs', jobs.slice(0, 60).map(function(j){
-      return '<tr><td>'+time(j.at)+'</td><td>'+esc(j.printer)+'</td><td>'+esc(j.doc||j.kind)+'</td><td class="'+(j.ok?'ok-t':'bad-t')+'">'+(j.ok?'printed':esc(j.reason+(j.message?': '+j.message:'')))+'</td><td class="muted">'+esc(j.route||'')+'</td><td class="r">'+(j.ms||'')+'</td></tr>';
+      return '<tr><td>'+time(j.at)+'</td><td>'+esc(j.printer)+'</td><td>'+esc(j.doc||j.kind)+'</td><td class="'+(j.ok?'ok-t':'bad-t')+'">'+(j.ok?'printed':esc(j.reason+(j.message?': '+j.message:'')))+'</td><td class="muted">'+esc(j.route||'')+'</td><td class="r">'+esc(j.ms||'')+'</td></tr>';
     }).join('') || '<tr><td colspan="6" class="muted">No jobs yet. Use "Test print" on a printer.</td></tr>');
   }
   function renderSys(s){
@@ -340,7 +387,7 @@ ol.steps b{font-weight:600}
   }
   function load(){
     if (editing) return;
-    api('status').then(function(s){ renderTop(s); renderPrinters(s); renderPos(s); renderOrigins(s); renderJobs(s); renderSys(s); })
+    api('status').then(function(s){ renderTop(s); renderPrinters(s); renderDirect(s); renderPos(s); renderOrigins(s); renderJobs(s); renderSys(s); })
       .catch(function(){ $('odot').className='dot bad'; $('otext').textContent='Agent not responding'; });
   }
   document.addEventListener('focusin', function(e){ if (e.target.matches('input')) editing = true; });
@@ -357,6 +404,16 @@ ol.steps b{font-weight:600}
     if (busy[key]) return; busy[key] = true; b.disabled = true;
     var done = function(){ busy[key] = false; b.disabled = false; load(); }, p;
     if (act === 'test') p = api('test', { name: name }).then(function(r){ toast(r.result && r.result.ok ? 'Test page sent to '+name+' ('+(r.result.ms||0)+' ms)' : 'Test failed: '+((r.result&&r.result.message)||'unknown')); });
+    else if (act === 'direct-pair') {
+      var code = $('direct-code').value.trim();
+      if (!/^\\d{8}$/.test(code)) { toast('Enter the 8-digit staging pairing code.'); done(); return; }
+      $('direct-code').value = '';
+      p = api('direct-pair', { code: code }).then(function(){ toast('Connected to staging'); });
+    }
+    else if (act === 'direct-disconnect') {
+      if (!confirm('Disconnect direct printing on this PC? Any ticket already printing will finish. Remove or revoke this PC in staging Print Settings as well.')) { done(); return; }
+      p = api('direct-disconnect', {}).then(function(){ toast('Direct printing disconnected'); });
+    }
     else if (act === 'refresh') p = api('refresh', {}).then(function(){ toast('Printer list refreshed'); });
     else if (act === 'check-updates') p = api('check-updates', {}).then(function(){ toast('Checking for updates… the result appears under System in a minute'); });
     else if (act === 'restart') { if (!confirm('Restart the print agent now? Printing pauses for a few seconds.')) { done(); return; } p = api('restart', {}).then(function(){ toast('Restarting…'); }); }

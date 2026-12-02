@@ -115,7 +115,7 @@ class Lane {
       while (this.queue.length) {
         const job = this.queue.shift();
         const ttl = job.kind === 'drawer' ? this.deps.drawerTtlMs() : this.deps.jobTtlMs();
-        if (Date.now() - job.at > ttl) {
+        if (Date.now() - job.at > ttl || (job.expiresAt && Date.now() >= job.expiresAt)) {
           this.stats.dropped += 1;
           this.finish(job, { ok: false, reason: 'expired', message: 'ticket waited too long and was not printed' });
           continue;

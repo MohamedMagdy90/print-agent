@@ -194,6 +194,14 @@ function createHttpServer(app) {
     }
     if (method === 'POST' && path.startsWith('/api/')) {
       requireAdmin(req);
+      if (path === '/api/direct-pair' || path === '/api/direct-disconnect') {
+        const peer = req.socket.remoteAddress;
+        const host = String(req.headers.host || '').toLowerCase();
+        const validHost = [`localhost:${port()}`, `127.0.0.1:${port()}`, `[::1]:${port()}`];
+        if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(peer) || !validHost.includes(host)) {
+          throw new HttpError(403, 'Direct printing can only be connected from the localhost status page on this PC');
+        }
+      }
       const out = await app.admin(path.slice(5), parseJson(await readBody(req)));
       return send(req, res, 200, Object.assign({ ok: true }, out || {}));
     }

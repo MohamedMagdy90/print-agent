@@ -15,6 +15,7 @@ const { PrinterRegistry } = require('./printers');
 const { LaneManager } = require('./lanes');
 const { Renderer, Executor } = require('./printJob');
 const { HealthMonitor } = require('./health');
+const { DirectPrintClient } = require('./directPrint');
 const { createHttpServer, statusFor, HttpError, originMatches } = require('./http');
 
 const EXIT_RESTART = 75;
@@ -176,6 +177,7 @@ function run() {
       doc: String(b.inv_no || b.name || b.doc || 'ticket').slice(0, 120),
       profile: registry.profile(desc, { dot: b.dot === true || b.dot === 'true' }),
       baseUrl: ctx.origin && /^https?:\/\//i.test(ctx.origin) ? ctx.origin : '',
+      expiresAt: ctx.expiresAt || null,
     };
     if (type === 'raw' || type === 'escpos' || type === 'base64') {
       job.kind = 'raw';
@@ -187,8 +189,27 @@ function run() {
       job.kind = 'html';
       job.html = String(html);
     }
-    return answer(job, lanes.lane(desc.name).submit(job));
+    const completion = lanes.lane(desc.name).submit(job);
+    if (ctx.waitForCompletion) return completion;
+    return answer(job, completion);
   }
+
+  const direct = new DirectPrintClient({
+    dataDir: DATA_DIR,
+    log,
+    submit: async (body, context) => {
+      try {
+        return await print(body, context);
+      } catch (error) {
+        if (error instanceof HttpError) return { ok: false, reason: error.extra.reason || 'invalid_ticket', message: error.message };
+        throw error;
+      }
+    },
+    printers: async () => {
+      await registry.refresh();
+      return registry.all().map((p) => ({ printerName: p.name }));
+    },
+  });
 
   async function openDrawer(body) {
     const b = body || {};
@@ -230,6 +251,18 @@ function run() {
   async function admin(action, body) {
     const b = body || {};
     switch (action) {
+      case 'direct-pair':
+        try {
+          return { direct: await direct.pair(b.code) };
+        } catch (error) {
+          throw new HttpError(400, error.message);
+        }
+      case 'direct-disconnect':
+        try {
+          return { direct: direct.disconnect() };
+        } catch (error) {
+          throw new HttpError(400, error.message);
+        }
       case 'printer': {
         if (!b.name) throw new HttpError(400, 'name required');
         const settings = config.updatePrinter(b.name, b.patch || {}, log);
@@ -365,6 +398,7 @@ function run() {
       },
       supervisor: supervisorInfo,
       updates: updateStatus(),
+      direct: direct.info(),
       renderer: renderer.info(),
       spooler: spool ? spool.info() : null,
       printers: registry.all().map(printerView),
@@ -412,6 +446,7 @@ function run() {
         requestRepair(log);
       }
       registry.start();
+      direct.start();
       health.start();
       renderer.warm();
     } catch (error) {
@@ -443,6 +478,7 @@ function run() {
   function shutdown(code) {
     if (shuttingDown) return;
     shuttingDown = true;
+    direct.stop();
     servers.forEach((s) => s.close());
     const deadline = Date.now() + 5000;
     const wait = () => {
