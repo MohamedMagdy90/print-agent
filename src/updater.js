@@ -16,7 +16,7 @@ const path = require('node:path');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
-const { IS_WIN, isSea, argValue } = require('./env');
+const { IS_WIN, VERSION, isSea, argValue } = require('./env');
 const { createLogger } = require('./log');
 const config = require('./config');
 const appdirs = require('./appdirs');
@@ -375,6 +375,12 @@ async function check() {
 
 function run() {
   log = createLogger('updater', { echo: Boolean(process.stdout && process.stdout.isTTY) });
+
+  if (/-staging\./.test(VERSION)) {
+    log.info('staging test build: stable-channel updates are disabled; install the next staging test manually');
+    process.exit(0);
+  }
+
   config.load(log);
   const cfg = config.get();
   if (cfg.updates && cfg.updates.enabled === false && !process.argv.includes('--force')) {

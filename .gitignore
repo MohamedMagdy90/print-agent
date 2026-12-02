@@ -4,3 +4,5 @@ dist/
 test/out/
 *.log
 .signing/
+.same/
+staging-integration/api/var/

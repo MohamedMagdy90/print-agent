@@ -127,12 +127,12 @@ ol.steps b{font-weight:600}
     <div class="sec-h"><h2 id="direct-title">Direct printing<em>staging preview · not released</em></h2><span class="badge warn">Opt-in only</span></div>
     <div class="panel">
       <div id="direct-status"><span class="muted">Checking connection…</span></div>
-      <p class="hint">Connects this agent directly to staging, without keeping a POS tab open. Requires the matching server and POS changes; these have not been deployed. Existing local printing is unchanged.</p>
+      <p class="hint">Connects this agent directly to staging, without keeping a POS tab open. Pair it with the same till in staging POS Print Settings. Existing local printing is unchanged. Do not install this test build on a live customer PC.</p>
       <div class="row" id="direct-pair-controls" style="margin-top:14px">
         <label class="f" style="max-width:240px" for="direct-code">Staging pairing code<input id="direct-code" type="text" inputmode="numeric" autocomplete="off" maxlength="8" placeholder="8 digits from staging POS" aria-describedby="direct-help"></label>
         <button data-act="direct-pair">Connect this PC</button>
       </div>
-      <p class="hint" id="direct-help">When server setup is ready, create a single-use code in staging POS Print Settings. Never enter a password here. This preview cannot connect to production.</p>
+      <p class="hint" id="direct-help">Create a single-use code in staging POS Print Settings. Never enter a password here. This preview cannot connect to production.</p>
       <div class="actions" id="direct-disconnect-controls" hidden><button class="ghost" data-act="direct-disconnect">Disconnect this PC</button></div>
     </div>
   </section>

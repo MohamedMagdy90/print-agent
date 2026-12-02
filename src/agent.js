@@ -49,6 +49,7 @@ function requestRepair(log) {
 
 /** What the SYSTEM updater last did (written next to the program, readable by everyone). */
 function updateStatus() {
+  if (/-staging\./.test(VERSION)) return { enabled: false, installed: isSea(), channel: 'staging-manual' };
   const enabled = !(config.get().updates && config.get().updates.enabled === false);
   if (!isSea()) return { enabled, installed: false };
   try {

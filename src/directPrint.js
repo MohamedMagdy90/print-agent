@@ -276,7 +276,9 @@ class DirectPrintClient {
           await this.acknowledge(entry, credentials);
         }
         if (this.inflight.size >= 4) { await Promise.race(this.inflight.values()); continue; }
-        const response = await this.call('/jobs/next?wait=20', { credentials });
+        const inventory = typeof this.printers === 'function' ? await this.printers() : null;
+        const printerQuery = inventory ? `&printers=${encodeURIComponent(JSON.stringify(inventory.slice(0, 50)))}` : '';
+        const response = await this.call(`/jobs/next?wait=20${printerQuery}`, { credentials });
         if (!alive()) return;
         if (!response || !Object.prototype.hasOwnProperty.call(response, 'job')) throw new Error('Invalid direct-print server response');
         this.state = 'online';
