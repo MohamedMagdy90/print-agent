@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Finds a Chromium engine to render tickets with. Nothing to install: every Windows 10/11 PC has
+ * Finds Chromium engines to render tickets with. Nothing to install: every Windows 10/11 PC has
  * Microsoft Edge. Order: explicit path -> bundled renderer (if a build shipped one) -> Edge -> Chrome.
  */
 const fs = require('node:fs');
@@ -35,14 +35,29 @@ function candidates(explicit) {
     list.push('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge');
     list.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
   } else {
-    list.push('/usr/bin/microsoft-edge', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser');
+    list.push(
+      '/usr/bin/microsoft-edge',
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser'
+    );
   }
   return list;
 }
 
-function findBrowser(explicit) {
-  for (const p of candidates(explicit)) if (exists(p)) return p;
-  return null;
+function findBrowsers(explicit) {
+  const seen = new Set();
+  return candidates(explicit).filter((p) => {
+    const key = IS_WIN ? String(p).toLowerCase() : p;
+    if (seen.has(key) || !exists(p)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
-module.exports = { findBrowser, candidates };
+function findBrowser(explicit) {
+  return findBrowsers(explicit)[0] || null;
+}
+
+module.exports = { findBrowser, findBrowsers, candidates };

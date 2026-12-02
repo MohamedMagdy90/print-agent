@@ -7,12 +7,11 @@
  * Request "render": { html, baseUrl, cssWidth, dots, output: 'escpos'|'gray', escpos, assetTimeoutMs }
  *   escpos -> Buffer of printer bytes;  gray -> { width, height, gray: Uint8Array }
  */
-const fs = require('node:fs');
-const path = require('node:path');
 const { PNG } = require('pngjs');
-const { DATA_DIR, IS_WIN, argValue } = require('../env');
+const { IS_WIN, argValue } = require('../env');
 const { serveWorker } = require('../workerProcess');
-const { findBrowser } = require('./browser');
+const { findBrowsers } = require('./browser');
+const { launchRenderer } = require('./launch');
 const { encodeRaster } = require('../escpos');
 
 let browser = null;
@@ -48,38 +47,6 @@ function launchArgs() {
     '--mute-audio',
     '--force-color-profile=srgb',
   ];
-}
-
-function cleanupOldProfiles() {
-  try {
-    for (const name of fs.readdirSync(DATA_DIR)) {
-      if (/^renderer-profile-\d+$/.test(name)) fs.rmSync(path.join(DATA_DIR, name), { recursive: true, force: true });
-    }
-  } catch (e) {
-    /* ignore */
-  }
-}
-
-async function launch(executablePath) {
-  const opts = {
-    executablePath,
-    headless: true,
-    pipe: true,
-    defaultViewport: null,
-    protocolTimeout: 20000,
-    timeout: 40000,
-    handleSIGINT: false,
-    handleSIGTERM: false,
-    handleSIGHUP: false,
-    args: launchArgs(),
-  };
-  try {
-    return await puppeteer.launch(Object.assign({}, opts, { userDataDir: path.join(DATA_DIR, 'renderer-profile') }));
-  } catch (error) {
-    // A profile still locked by a dead renderer must not stop printing: use a private one.
-    log.warn(`renderer launch failed (${String(error.message).split('\n')[0]}); retrying with a fresh profile`);
-    return puppeteer.launch(Object.assign({}, opts, { userDataDir: path.join(DATA_DIR, `renderer-profile-${process.pid}`) }));
-  }
 }
 
 async function newPage() {
@@ -199,7 +166,11 @@ async function renderOn(page, p) {
   let totalRows = 0;
   for (let y = 0; y < cssHeight; y += tile) {
     const h = Math.min(tile, cssHeight - y);
-    const png = await page.screenshot({ type: 'png', clip: { x: 0, y, width: cssWidth, height: h }, captureBeyondViewport: true });
+    const png = await page.screenshot({
+      type: 'png',
+      clip: { x: 0, y, width: cssWidth, height: h },
+      captureBeyondViewport: true,
+    });
     const part = decodeGray(Buffer.from(png), dots);
     chunks.push(part.gray);
     totalRows += part.height;
@@ -236,10 +207,9 @@ function run() {
       log = workerLog;
       if (IS_WIN) require('../win/jobObject').killChildrenWithMe();
       puppeteer = require('puppeteer-core');
-      const exe = findBrowser(argValue('browser', ''));
-      if (!exe) throw new Error('No renderer found: Microsoft Edge or Google Chrome is required');
-      cleanupOldProfiles();
-      browser = await launch(exe);
+      const executables = findBrowsers(argValue('browser', ''));
+      const launched = await launchRenderer({ puppeteer, executables, args: launchArgs(), log });
+      browser = launched.browser;
       browser.on('disconnected', () => {
         log.error('renderer browser disconnected');
         setTimeout(() => process.exit(1), 50);
@@ -252,7 +222,7 @@ function run() {
       } catch (e) {
         /* ignore */
       }
-      return { browser: exe, version, pages };
+      return { browser: launched.executablePath, version, pages, transport: launched.transport };
     }
   );
 }

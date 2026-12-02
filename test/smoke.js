@@ -201,7 +201,15 @@ async function main() {
       check('agent killed -> supervisor restarts it', true, `back in ${Date.now() - t} ms`);
       await waitFor(async () => (await req('GET', '/api/status', null, ADMIN)).json.renderer.state === 'ready', 60000, 'renderer');
       const r2 = await req('POST', '/print', { printer: 'Receipt', inv_no: 'AFTER-CRASH', data: kot(8) });
-      check('prints after agent restart', r2.status === 200, `${r2.ms} ms`);
+      // 202 is the documented accepted/queued response during a cold render; confirm actual
+      // completion rather than declaring a healthy restart broken (or accepting queued as printed).
+      let completed = null;
+      await waitFor(async () => {
+        const state = (await req('GET', '/api/status', null, ADMIN)).json;
+        completed = (state.recentJobs || []).find((j) => j.doc === 'AFTER-CRASH');
+        return Boolean(completed);
+      }, 45000, 'post-restart ticket completion');
+      check('prints after agent restart', [200, 202].includes(r2.status) && completed.ok === true, `HTTP ${r2.status}, ${completed.reason || 'ok'}, ${completed.ms} ms`);
     }
 
     if (phase === 'freeze') {
