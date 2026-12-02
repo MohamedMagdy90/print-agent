@@ -299,7 +299,7 @@ function routePrintJob(socket, event, payload, room, ack) {
       return reply({
         ok: false,
         reason: "direct_required",
-        message: "This staging till uses direct printing. Reload this device before sending another ticket.",
+        message: "This till uses direct printing. Reload this device before sending another ticket.",
       });
     }
   } catch (error) {

@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Staging direct-print protocol (not enabled until paired by the local administrator).
+ * Direct-print protocol (not enabled until paired by the local administrator).
  * POST /pair { code, installation_id, name, version, printers } ->
  *   { device_id, device_token, label, room }
  * GET /jobs/next?wait=20 (device Bearer token) -> { job: null | Job }
@@ -14,13 +14,26 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { VERSION } = require('./env');
 
-const STAGING_ORIGIN = 'https://staging-pos.softwari.com';
+const LEGACY_ORIGIN = 'https://staging-pos.softwari.com'; // fallback for pairings created before server addresses were saved
 const PREFIX = '/api/v1/print-agent';
 const MAX_RESPONSE = 2 * 1024 * 1024;
 const MAX_AGE = 120000;
 const SAFE_ID = /^[a-zA-Z0-9_-]{8,128}$/;
 const validId = (value) => typeof value === 'string' && SAFE_ID.test(value);
 const TERMINAL = new Set(['printed', 'failed', 'expired', 'uncertain']);
+
+function normalizeServer(value) {
+  let url;
+  try {
+    url = new URL(String(value || '').trim());
+  } catch (e) {
+    throw new Error('Enter the HTTPS POS server address shown in POS Print Settings');
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+    throw new Error('Use an HTTPS server address without a path, password, query or fragment');
+  }
+  return url.origin;
+}
 
 function atomicWrite(file, value) {
   const tmp = `${file}.tmp`;
@@ -35,8 +48,12 @@ function atomicWrite(file, value) {
 }
 
 function readJson(file, fallback) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
-  catch (error) { if (error.code === 'ENOENT') return fallback; throw new Error('Saved direct-print data is unreadable; direct printing was stopped'); }
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return fallback;
+    throw new Error('Saved direct-print data is unreadable; direct printing was stopped');
+  }
 }
 
 /** Write BEFORE touching a printer; an interrupted write/print is never automatically replayed. */
@@ -44,50 +61,128 @@ class JobJournal {
   constructor(file) {
     this.file = file;
     const data = readJson(file, { version: 1, entries: {} });
-    if (data.version !== 1 || !data.entries || typeof data.entries !== 'object' || Array.isArray(data.entries)) throw new Error('Invalid direct-print journal');
+    if (data.version !== 1 || !data.entries || typeof data.entries !== 'object' || Array.isArray(data.entries)) {
+      throw new Error('Invalid direct-print journal');
+    }
     this.entries = data.entries;
     for (const [key, entry] of Object.entries(this.entries)) {
-      if (!entry || typeof entry !== 'object' || !validId(entry.device) || !validId(entry.id) || key !== this.key(entry.device, entry.id) || !/^[a-f0-9]{64}$/.test(entry.hash) || !Number.isFinite(entry.at) || !Number.isFinite(entry.expires)) throw new Error('Invalid direct-print journal entry');
+      if (
+        !entry ||
+        typeof entry !== 'object' ||
+        !validId(entry.device) ||
+        !validId(entry.id) ||
+        key !== this.key(entry.device, entry.id) ||
+        !/^[a-f0-9]{64}$/.test(entry.hash) ||
+        !Number.isFinite(entry.at) ||
+        !Number.isFinite(entry.expires)
+      ) {
+        throw new Error('Invalid direct-print journal entry');
+      }
       if (entry.result && !TERMINAL.has(entry.result.status)) throw new Error('Invalid direct-print result');
-      if (!entry.result) entry.result = { status: 'uncertain', reason: 'agent_restarted', message: 'Agent restarted during this ticket. Check the printer before manually reprinting.' };
+      if (!entry.result) {
+        entry.result = {
+          status: 'uncertain',
+          reason: 'agent_restarted',
+          message: 'Agent restarted during this ticket. Check the printer before manually reprinting.'
+        };
+      }
     }
     this.save();
   }
-  save() { atomicWrite(this.file, { version: 1, entries: this.entries }); }
-  key(device, id) { return crypto.createHash('sha256').update(`${device}:${id}`).digest('hex'); }
-  get(device, id) { return this.entries[this.key(device, id)]; }
+
+  save() {
+    atomicWrite(this.file, { version: 1, entries: this.entries });
+  }
+
+  key(device, id) {
+    return crypto.createHash('sha256').update(`${device}:${id}`).digest('hex');
+  }
+
+  get(device, id) {
+    return this.entries[this.key(device, id)];
+  }
+
   begin(device, job, hash) {
     for (const [key, entry] of Object.entries(this.entries)) {
       if (entry.acknowledged && Date.now() - entry.expires > 24 * 3600000) delete this.entries[key];
     }
     if (Object.keys(this.entries).length >= 10000) throw new Error('Direct-print journal is full; no tickets were sent');
-    const entry = { device, id: job.id, hash, at: Date.now(), expires: job.expires_at, acknowledged: false, result: null };
+    const entry = {
+      device,
+      id: job.id,
+      hash,
+      at: Date.now(),
+      expires: job.expires_at,
+      acknowledged: false,
+      result: null
+    };
     this.entries[this.key(device, job.id)] = entry;
     this.save();
     return entry;
   }
-  finish(entry, result) { entry.result = result; this.save(); }
-  acknowledged(entry) { entry.acknowledged = true; this.save(); }
-  pending(device) { return Object.values(this.entries).filter((e) => e.device === device && e.result && !e.acknowledged); }
+
+  finish(entry, result) {
+    entry.result = result;
+    this.save();
+  }
+
+  acknowledged(entry) {
+    entry.acknowledged = true;
+    this.save();
+  }
+
+  pending(device) {
+    return Object.values(this.entries).filter((e) => e.device === device && e.result && !e.acknowledged);
+  }
 }
 
 function validateJob(job, now = Date.now()) {
   if (!job || typeof job !== 'object' || !validId(job.id)) throw new Error('Invalid direct-print job ID');
-  const created = job.created_at, expires = job.expires_at;
-  if (!Number.isSafeInteger(created) || !Number.isSafeInteger(expires) || expires <= created || expires - created > MAX_AGE || created > now + 30000) throw new Error('Invalid direct-print job lifetime');
+  const created = job.created_at;
+  const expires = job.expires_at;
+  if (
+    !Number.isSafeInteger(created) ||
+    !Number.isSafeInteger(expires) ||
+    expires <= created ||
+    expires - created > MAX_AGE ||
+    created > now + 30000
+  ) {
+    throw new Error('Invalid direct-print job lifetime');
+  }
   const p = job.payload;
-  if (!p || typeof p !== 'object' || typeof p.printer !== 'string' || !p.printer.trim() || p.printer.length > 255 || typeof p.data !== 'string' || !p.data || Buffer.byteLength(p.data) > 1024 * 1024) throw new Error('Invalid direct-print ticket');
+  if (
+    !p ||
+    typeof p !== 'object' ||
+    typeof p.printer !== 'string' ||
+    !p.printer.trim() ||
+    p.printer.length > 255 ||
+    typeof p.data !== 'string' ||
+    !p.data ||
+    Buffer.byteLength(p.data) > 1024 * 1024
+  ) {
+    throw new Error('Invalid direct-print ticket');
+  }
   // Remote drawer pulses and arbitrary raw commands are deliberately not part of this protocol.
   const type = String(p.type || 'html').toLowerCase();
   if (!['html', 'text', 'txt'].includes(type)) throw new Error('Unsupported direct-print ticket type');
-  if (p.inv_no != null && (typeof p.inv_no !== 'string' || p.inv_no.length > 120)) throw new Error('Invalid ticket reference');
+  if (p.inv_no != null && (typeof p.inv_no !== 'string' || p.inv_no.length > 120)) {
+    throw new Error('Invalid ticket reference');
+  }
   const payload = { printer: p.printer.trim(), data: p.data, type, inv_no: p.inv_no || 'ticket', dot: p.dot === true };
   const hash = crypto.createHash('sha256').update(JSON.stringify({ created, expires, payload })).digest('hex');
   return { payload, hash, expired: expires <= now || now - created > MAX_AGE };
 }
 
 function validCredentials(value) {
-  return value && validId(value.device_id) && typeof value.device_token === 'string' && /^[a-zA-Z0-9_.~-]{32,512}$/.test(value.device_token) && typeof value.room === 'string' && value.room.length > 0 && value.room.length <= 255;
+  return (
+    value &&
+    validId(value.device_id) &&
+    typeof value.device_token === 'string' &&
+    /^[a-zA-Z0-9_.~-]{32,512}$/.test(value.device_token) &&
+    typeof value.room === 'string' &&
+    value.room.length > 0 &&
+    value.room.length <= 255
+  );
 }
 
 class DirectPrintClient {
@@ -96,7 +191,8 @@ class DirectPrintClient {
     this.log = log;
     this.submit = submit;
     this.printers = printers;
-    this.transport = request; // injectable only in tests; the live origin is pinned below
+    this.transport = request; // injectable only in tests; live requests use the saved HTTPS origin
+    this.server = '';
     this.retryMs = retryMs;
     this.file = path.join(dataDir, 'direct-print-device.json');
     this.credentials = null;
@@ -113,10 +209,21 @@ class DirectPrintClient {
   }
 
   info() {
-    return { state: this.state, server: STAGING_ORIGIN, paired: Boolean(this.credentials), label: this.credentials?.label || null,
-      room: this.credentials?.room || null, deviceId: this.credentials?.device_id || null, error: this.error,
-      lastContactAt: this.lastContactAt, activeJobs: this.inflight.size, lastResult: this.lastResult,
-      pendingResults: this.journal && this.credentials ? this.journal.pending(this.credentials.device_id).length : 0 };
+    return {
+      state: this.state,
+      server: this.server || null,
+      paired: Boolean(this.credentials),
+      label: this.credentials?.label || null,
+      room: this.credentials?.room || null,
+      deviceId: this.credentials?.device_id || null,
+      error: this.error,
+      lastContactAt: this.lastContactAt,
+      activeJobs: this.inflight.size,
+      lastResult: this.lastResult,
+      pendingResults: this.journal && this.credentials
+        ? this.journal.pending(this.credentials.device_id).length
+        : 0
+    };
   }
 
   init() {
@@ -129,38 +236,71 @@ class DirectPrintClient {
       const value = readJson(this.file, null);
       if (!value) return;
       if (!validCredentials(value)) throw new Error('Saved device pairing is invalid; reconnect this PC');
+      this.server = normalizeServer(value.server || LEGACY_ORIGIN);
       this.init();
-      this.credentials = value;
+      this.credentials = { ...value, server: this.server };
       this.launch();
-    } catch (error) { this.state = 'blocked'; this.error = error.message; }
+    } catch (error) {
+      this.state = 'blocked';
+      this.error = error.message;
+    }
   }
 
-  async pair(code) {
-    if (this.pairing || this.credentials || this.inflight.size) throw new Error('Disconnect the current pairing and wait for printing to finish first');
-    if (!/^[0-9]{8}$/.test(String(code || ''))) throw new Error('Enter the 8-digit pairing code from staging POS Print Settings');
+  async pair(code, server) {
+    if (this.pairing || this.credentials || this.inflight.size) {
+      throw new Error('Disconnect the current pairing and wait for printing to finish first');
+    }
+    if (!/^[0-9]{8}$/.test(String(code || ''))) {
+      throw new Error('Enter the 8-digit pairing code from POS Print Settings');
+    }
+    this.server = normalizeServer(server);
     this.pairing = true;
     this.state = 'pairing';
     this.error = null;
     try {
       this.init();
-      const value = await this.call('/pair', { method: 'POST', body: { code: String(code), installation_id: this.installationId(), name: 'Softwari Print Agent', version: VERSION, printers: await this.printers() } });
+      const value = await this.call('/pair', {
+        method: 'POST',
+        body: {
+          code: String(code),
+          installation_id: this.installationId(),
+          name: 'Softwari Print Agent',
+          version: VERSION,
+          printers: await this.printers()
+        }
+      });
       if (!validCredentials(value)) throw new Error('The server returned an invalid device pairing');
-      this.credentials = { device_id: value.device_id, device_token: value.device_token, room: value.room, label: String(value.label || 'Staging print station').slice(0, 120) };
-      try { atomicWrite(this.file, this.credentials); }
-      catch (error) { this.credentials = null; throw new Error('Could not save device pairing; direct printing was not enabled'); }
+      this.credentials = {
+        device_id: value.device_id,
+        device_token: value.device_token,
+        room: value.room,
+        server: this.server,
+        label: String(value.label || 'Print station').slice(0, 120)
+      };
+      try {
+        atomicWrite(this.file, this.credentials);
+      } catch (error) {
+        this.credentials = null;
+        throw new Error('Could not save device pairing; direct printing was not enabled');
+      }
       this.launch();
       return this.info();
     } catch (error) {
       this.state = 'unpaired';
       this.error = error.message;
       throw error;
-    } finally { this.pairing = false; }
+    } finally {
+      this.pairing = false;
+    }
   }
 
   installationId() {
     const file = path.join(this.dataDir, 'direct-print-installation.json');
     let value = readJson(file, null);
-    if (!value) { value = { id: crypto.randomBytes(24).toString('hex') }; atomicWrite(file, value); }
+    if (!value) {
+      value = { id: crypto.randomBytes(24).toString('hex') };
+      atomicWrite(file, value);
+    }
     if (!validId(value.id)) throw new Error('Invalid saved installation ID');
     return value.id;
   }
@@ -171,6 +311,7 @@ class DirectPrintClient {
     fs.rmSync(this.file, { force: true });
     this.stop();
     this.credentials = null;
+    this.server = '';
     this.state = 'unpaired';
     this.error = null;
     this.lastContactAt = null;
@@ -187,7 +328,13 @@ class DirectPrintClient {
   launch() {
     this.running = true;
     const generation = ++this.generation;
-    this.loop(generation).catch(() => { if (generation === this.generation) { this.running = false; this.state = 'blocked'; this.error = 'Direct-print connection stopped unexpectedly'; } });
+    this.loop(generation).catch(() => {
+      if (generation === this.generation) {
+        this.running = false;
+        this.state = 'blocked';
+        this.error = 'Direct-print connection stopped unexpectedly';
+      }
+    });
   }
 
   async call(suffix, { method = 'GET', body, credentials = null, timeout = 30000 } = {}) {
@@ -197,42 +344,72 @@ class DirectPrintClient {
     try {
       const options = { method, redirect: 'error', signal: controller.signal, headers: { Accept: 'application/json' } };
       if (credentials) options.headers.Authorization = `Bearer ${credentials.device_token}`;
-      if (body !== undefined) { options.headers['Content-Type'] = 'application/json'; options.body = JSON.stringify(body); }
-      const response = await (this.transport || fetch)(`${STAGING_ORIGIN}${PREFIX}${suffix}`, options);
+      if (body !== undefined) {
+        options.headers['Content-Type'] = 'application/json';
+        options.body = JSON.stringify(body);
+      }
+      const origin = normalizeServer(credentials?.server || this.server);
+      if (credentials && origin !== this.server) throw new Error('Paired server mismatch');
+      const response = await (this.transport || fetch)(`${origin}${PREFIX}${suffix}`, options);
       if (!response.ok) {
         if (response.body) {
-          try { await response.body.cancel(); } catch {}
+          try {
+            await response.body.cancel();
+          } catch {}
         }
-        const error = new Error(response.status === 401 || response.status === 403 ? 'Pairing refused or revoked. Reconnect this PC in staging Print Settings.' : `Staging print server returned HTTP ${response.status}`);
+        const error = new Error(
+          response.status === 401 || response.status === 403
+            ? 'Pairing refused or revoked. Reconnect this PC in POS Print Settings.'
+            : `Print server returned HTTP ${response.status}`
+        );
         error.status = response.status;
         throw error;
       }
-      if (!/application\/json/i.test(response.headers.get('content-type') || '')) throw new Error('Staging print server did not return JSON');
+      if (!/application\/json/i.test(response.headers.get('content-type') || '')) {
+        throw new Error('Print server did not return JSON');
+      }
       const reader = response.body.getReader();
-      const parts = []; let length = 0;
+      const parts = [];
+      let length = 0;
       try {
         for (;;) {
           const part = await reader.read();
           if (part.done) break;
           length += part.value.length;
-          if (length > MAX_RESPONSE) { await reader.cancel(); throw new Error('Staging print response exceeded its size limit'); }
+          if (length > MAX_RESPONSE) {
+            await reader.cancel();
+            throw new Error('Print response exceeded its size limit');
+          }
           parts.push(Buffer.from(part.value));
         }
-      } finally { reader.releaseLock(); }
+      } finally {
+        reader.releaseLock();
+      }
       let value;
-      try { value = JSON.parse(Buffer.concat(parts).toString('utf8')); }
-      catch (error) { throw new Error('Staging print server returned invalid JSON'); }
+      try {
+        value = JSON.parse(Buffer.concat(parts).toString('utf8'));
+      } catch (error) {
+        throw new Error('Print server returned invalid JSON');
+      }
       this.lastContactAt = Date.now();
       return value;
     } catch (error) {
       if (error.status) throw error;
       // Never log a token, pairing code, response body or a fetch exception carrying request headers.
-      throw new Error('Cannot reach the staging print service; check the connection and server setup');
-    } finally { clearTimeout(timer); this.controllers.delete(controller); }
+      throw new Error('Cannot reach the print service; check the connection and server setup');
+    } finally {
+      clearTimeout(timer);
+      this.controllers.delete(controller);
+    }
   }
 
   async acknowledge(entry, credentials) {
-    const result = await this.call(`/jobs/${encodeURIComponent(entry.id)}/result`, { method: 'POST', body: entry.result, credentials, timeout: 10000 });
+    const result = await this.call(`/jobs/${encodeURIComponent(entry.id)}/result`, {
+      method: 'POST',
+      body: entry.result,
+      credentials,
+      timeout: 10000
+    });
     if (!result || result.ok !== true) throw new Error('Print result was not acknowledged by the server');
     this.journal.acknowledged(entry);
   }
@@ -241,21 +418,49 @@ class DirectPrintClient {
     const checked = validateJob(job);
     const existing = this.journal.get(credentials.device_id, job.id);
     if (existing) {
-      if (existing.hash !== checked.hash) throw new Error('Server reused a print job ID for different content; ticket was blocked');
+      if (existing.hash !== checked.hash) {
+        throw new Error('Server reused a print job ID for different content; ticket was blocked');
+      }
       existing.acknowledged = false;
       this.journal.save();
       return existing;
     }
     const entry = this.journal.begin(credentials.device_id, job, checked.hash);
     let result;
-    if (checked.expired) result = { status: 'expired', reason: 'expired', message: 'Ticket expired before it reached this PC' };
-    else {
+    if (checked.expired) {
+      result = { status: 'expired', reason: 'expired', message: 'Ticket expired before it reached this PC' };
+    } else {
       try {
-        const output = await this.submit(checked.payload, { origin: STAGING_ORIGIN, expiresAt: job.expires_at, waitForCompletion: true });
-        if (!output || typeof output.ok !== 'boolean' || output.queued) result = { status: 'uncertain', reason: 'completion_unknown', message: 'No final printer result. Check the printer before reprinting.' };
-        else result = output.ok ? { status: 'printed' } : { status: ['timeout', 'spool_timeout', 'reset'].includes(output.reason) ? 'uncertain' : output.reason === 'expired' ? 'expired' : 'failed', reason: String(output.reason || 'failed').slice(0, 80), message: String(output.message || '').slice(0, 250) };
+        const output = await this.submit(checked.payload, {
+          origin: credentials.server || this.server,
+          expiresAt: job.expires_at,
+          waitForCompletion: true
+        });
+        if (!output || typeof output.ok !== 'boolean' || output.queued) {
+          result = {
+            status: 'uncertain',
+            reason: 'completion_unknown',
+            message: 'No final printer result. Check the printer before reprinting.'
+          };
+        } else {
+          result = output.ok
+            ? { status: 'printed' }
+            : {
+                status: ['timeout', 'spool_timeout', 'reset'].includes(output.reason)
+                  ? 'uncertain'
+                  : output.reason === 'expired'
+                    ? 'expired'
+                    : 'failed',
+                reason: String(output.reason || 'failed').slice(0, 80),
+                message: String(output.message || '').slice(0, 250)
+              };
+        }
       } catch (error) {
-        result = { status: 'uncertain', reason: 'completion_unknown', message: 'Ticket completion could not be confirmed. Check the printer before reprinting.' };
+        result = {
+          status: 'uncertain',
+          reason: 'completion_unknown',
+          message: 'Ticket completion could not be confirmed. Check the printer before reprinting.'
+        };
       }
     }
     this.journal.finish(entry, result);
@@ -275,27 +480,50 @@ class DirectPrintClient {
           if (!alive()) return;
           await this.acknowledge(entry, credentials);
         }
-        if (this.inflight.size >= 4) { await Promise.race(this.inflight.values()); continue; }
+        if (this.inflight.size >= 4) {
+          await Promise.race(this.inflight.values());
+          continue;
+        }
         const inventory = typeof this.printers === 'function' ? await this.printers() : null;
-        const printerQuery = inventory ? `&printers=${encodeURIComponent(JSON.stringify(inventory.slice(0, 50)))}` : '';
+        const printerQuery = inventory
+          ? `&printers=${encodeURIComponent(JSON.stringify(inventory.slice(0, 50)))}`
+          : '';
         const response = await this.call(`/jobs/next?wait=20${printerQuery}`, { credentials });
         if (!alive()) return;
-        if (!response || !Object.prototype.hasOwnProperty.call(response, 'job')) throw new Error('Invalid direct-print server response');
+        if (!response || !Object.prototype.hasOwnProperty.call(response, 'job')) {
+          throw new Error('Invalid direct-print server response');
+        }
         this.state = 'online';
         this.error = null;
         failures = 0;
-        if (response.job === null) { await this.pause(250, generation); continue; }
+        if (response.job === null) {
+          await this.pause(250, generation);
+          continue;
+        }
         const job = response.job;
         validateJob(job);
-        if (this.inflight.has(job.id)) { await this.pause(250, generation); continue; }
-        const promise = this.receive(job, credentials).catch((error) => {
-          if (alive()) { this.state = 'blocked'; this.error = error.message; this.stop(); }
-        }).finally(() => this.inflight.delete(job.id));
+        if (this.inflight.has(job.id)) {
+          await this.pause(250, generation);
+          continue;
+        }
+        const promise = this.receive(job, credentials)
+          .catch((error) => {
+            if (alive()) {
+              this.state = 'blocked';
+              this.error = error.message;
+              this.stop();
+            }
+          })
+          .finally(() => this.inflight.delete(job.id));
         this.inflight.set(job.id, promise);
       } catch (error) {
         if (!alive()) return;
         this.error = error.message;
-        if ([401, 403].includes(error.status)) { this.state = 'revoked'; this.stop(); return; }
+        if ([401, 403].includes(error.status)) {
+          this.state = 'revoked';
+          this.stop();
+          return;
+        }
         this.state = 'reconnecting';
         const delay = Math.min(30000, this.retryMs * 2 ** Math.min(failures++, 4));
         await this.pause(delay + Math.floor(Math.random() * delay / 4), generation);
@@ -306,10 +534,13 @@ class DirectPrintClient {
   pause(ms, generation) {
     return new Promise((resolve) => {
       const end = Date.now() + ms;
-      const tick = () => { if (generation !== this.generation || Date.now() >= end) resolve(); else setTimeout(tick, Math.min(100, end - Date.now())).unref(); };
+      const tick = () => {
+        if (generation !== this.generation || Date.now() >= end) resolve();
+        else setTimeout(tick, Math.min(100, end - Date.now())).unref();
+      };
       tick();
     });
   }
 }
 
-module.exports = { DirectPrintClient, JobJournal, validateJob, STAGING_ORIGIN };
+module.exports = { DirectPrintClient, JobJournal, validateJob, normalizeServer };

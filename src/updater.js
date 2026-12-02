@@ -376,8 +376,8 @@ async function check() {
 function run() {
   log = createLogger('updater', { echo: Boolean(process.stdout && process.stdout.isTTY) });
 
-  if (/-staging\./.test(VERSION)) {
-    log.info('staging test build: stable-channel updates are disabled; install the next staging test manually');
+  if (VERSION.includes('-')) {
+    log.info('manual-release channel: automatic stable-channel updates are disabled for this version');
     process.exit(0);
   }
 

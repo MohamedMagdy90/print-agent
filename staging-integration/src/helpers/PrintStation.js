@@ -272,7 +272,7 @@ export function setPrintStationStatus(status) {
 
 // Send a print job (KOT / receipt / cancellation) to this POS's print station.
 export async function routePrintJob(socket, isSocketConnected, eventName, data, room) {
-  if (typeof window !== "undefined" && window.location.hostname === "staging-pos.softwari.com") {
+  if (import.meta.env.VITE_DIRECT_PRINT_ENABLED === "true") {
     try {
       const { tryDirectPrint } = await import("./DirectPrinting");
       if (await tryDirectPrint(eventName, data, room)) return;

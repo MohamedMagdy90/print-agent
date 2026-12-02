@@ -76,7 +76,7 @@ app.use(
   express.raw({ type: "application/json" })
 );
 app.use((req, res, next) => {
-  if (CONFIG.FRONTEND_DOMAIN === "https://staging-pos.softwari.com" && req.path === "/api/v1/print-agent/jobs") return next();
+  if (process.env.DIRECT_PRINT_ENABLED === "true" && req.path === "/api/v1/print-agent/jobs") return next();
   return express.json()(req, res, next);
 });
 app.use(express.urlencoded({ extended: true }));

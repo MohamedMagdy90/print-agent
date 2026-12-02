@@ -49,7 +49,7 @@ function requestRepair(log) {
 
 /** What the SYSTEM updater last did (written next to the program, readable by everyone). */
 function updateStatus() {
-  if (/-staging\./.test(VERSION)) return { enabled: false, installed: isSea(), channel: 'staging-manual' };
+  if (VERSION.includes('-')) return { enabled: false, installed: isSea(), channel: 'manual' };
   const enabled = !(config.get().updates && config.get().updates.enabled === false);
   if (!isSea()) return { enabled, installed: false };
   try {
@@ -254,7 +254,7 @@ function run() {
     switch (action) {
       case 'direct-pair':
         try {
-          return { direct: await direct.pair(b.code) };
+          return { direct: await direct.pair(b.code, b.server) };
         } catch (error) {
           throw new HttpError(400, error.message);
         }

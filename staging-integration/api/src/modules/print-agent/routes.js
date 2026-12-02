@@ -1,5 +1,5 @@
 "use strict";
-// Staging-only direct printing. No migrations or writes to tenant sales data.
+// Direct printing is enabled explicitly per deployment. No migrations or writes to tenant sales data.
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -12,8 +12,37 @@ const { isLoggedIn, isAuthenticated } = require("../../middlewares/auth.middlewa
 const { requirePermission } = require("../../lib/permissions");
 
 const ROOT = path.resolve(__dirname, "../../..");
-const ENABLED = ROOT === "/var/www/softwari-staging-pos/public/api" && CONFIG.FRONTEND_DOMAIN === "https://staging-pos.softwari.com" && CONFIG.DATABASE_NAME === "stg_softwaripos";
-const DIR = path.join(ROOT, "var", "direct-print-staging");
+function httpsOrigin(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" &&
+      !url.username &&
+      !url.password &&
+      url.pathname === "/" &&
+      !url.search &&
+      !url.hash
+      ? url.origin
+      : null;
+  } catch (e) {
+    return null;
+  }
+}
+const SERVER_ORIGIN = httpsOrigin(process.env.DIRECT_PRINT_ORIGIN || CONFIG.FRONTEND_DOMAIN);
+const ENABLED = process.env.DIRECT_PRINT_ENABLED === "true" && Boolean(SERVER_ORIGIN);
+// Existing installations retain their device pairing records when this module is upgraded.
+const DIR = path.resolve(process.env.DIRECT_PRINT_DATA_DIR || path.join(ROOT, "var", "direct-print"));
+const ALLOWED_DBS = process.env.DIRECT_PRINT_ALLOWED_DATABASES
+  ? new Set(process.env.DIRECT_PRINT_ALLOWED_DATABASES.split(",").map((s) => s.trim()).filter(Boolean))
+  : null;
+const LEGACY_TOKENS = process.env.DIRECT_PRINT_ACCEPT_LEGACY_TOKENS === "true";
+const DOWNLOAD_URL = (() => {
+  try {
+    const url = new URL(process.env.DIRECT_PRINT_DOWNLOAD_URL);
+    return url.protocol === "https:" && !url.username && !url.password ? url.href : null;
+  } catch (e) {
+    return null;
+  }
+})();
 const TTL = 120000;
 const DEVICE = /^[a-zA-Z0-9_-]{8,128}$/;
 const RESULTS = new Set(["printed", "failed", "uncertain", "expired"]);
@@ -36,7 +65,8 @@ function read(kind, id, fallback = null) {
 }
 function write(kind, id, data) {
   fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
-  const target = file(kind, id), temp = target + ".tmp";
+  const target = file(kind, id);
+  const temp = target + ".tmp";
   const fd = fs.openSync(temp, "w", 0o600);
   try {
     fs.writeFileSync(fd, JSON.stringify(data));
@@ -56,7 +86,8 @@ function cleanPrinters(list) {
 }
 async function scopeFor(req) {
   const u = req.user || {};
-  const till = Number(u.posLicense), db = u.userDb;
+  const till = Number(u.posLicense);
+  const db = u.userDb;
   if (!Number.isSafeInteger(till) || till < 1 || typeof db !== "string" || !/^pos_[a-z0-9.-]+_db$/i.test(db)) {
     throw fail(403, "No till is selected for this session.");
   }
@@ -69,13 +100,24 @@ async function scopeFor(req) {
       c.release();
     }
   }
-  if (!accounts.names.has(db) || !(db.startsWith("pos_staging-") || db.startsWith("pos_stg"))) throw fail(403, "This business is not part of staging.");
+  if (!accounts.names.has(db) || (ALLOWED_DBS && !ALLOWED_DBS.has(db))) {
+    throw fail(403, "This business is not enabled for direct printing on this deployment.");
+  }
   const c = await getMySqlPromiseConnection(db);
   try {
-    const [rows] = await c.query("SELECT id, name FROM pos_license WHERE id = ? AND COALESCE(is_active, 1) = 1 LIMIT 1", [till]);
+    const [rows] = await c.query(
+      "SELECT id, name FROM pos_license WHERE id = ? AND COALESCE(is_active, 1) = 1 LIMIT 1",
+      [till]
+    );
     if (!rows.length) throw fail(403, "This till is not active.");
     const tenant = db.slice(4, -3);
-    return { key: scopeOf(db, till), db, till, room: `${till}${tenant}`, label: rows[0].name || `Till ${till}` };
+    return {
+      key: scopeOf(db, till),
+      db,
+      till,
+      room: `${till}${tenant}`,
+      label: rows[0].name || `Till ${till}`
+    };
   } finally {
     c.release();
   }
@@ -100,7 +142,8 @@ function deviceOfScope(key) {
   return device && !device.revoked && device.key === key ? device : null;
 }
 function summary(key) {
-  const device = deviceOfScope(key), q = queue(key);
+  const device = deviceOfScope(key);
+  const q = queue(key);
   return {
     paired: Boolean(device),
     online: Boolean(device && device.last_seen && Date.now() - device.last_seen < 45000),
@@ -124,8 +167,8 @@ const endpoint = (fn) => (req, res, next) => Promise.resolve(fn(req, res)).catch
 const router = Router();
 router.use((req, res, next) => {
   res.set("Cache-Control", "no-store");
-  if (!ENABLED || req.hostname !== "staging-pos.softwari.com") {
-    return res.status(404).json({ ok: false, message: "Direct printing is available on staging only." });
+  if (!ENABLED || req.headers.host?.toLowerCase() !== new URL(SERVER_ORIGIN).host.toLowerCase()) {
+    return res.status(404).json({ ok: false, message: "Direct printing is not enabled on this deployment." });
   }
   next();
 });
@@ -135,11 +178,12 @@ const manage = requirePermission(["org.till.manage", "enable_settings"]);
 
 router.get("/status", ...auth, endpoint(async (req, res) => {
   const scope = await scopeFor(req);
-  res.json({ ok: true, ...summary(scope.key) });
+  res.json({ ok: true, server_url: SERVER_ORIGIN, download_url: DOWNLOAD_URL, ...summary(scope.key) });
 }));
 
 router.post("/pairing-code", ...auth, manage, endpoint(async (req, res) => {
-  const scope = await scopeFor(req), now = Date.now();
+  const scope = await scopeFor(req);
+  const now = Date.now();
   const old = read("code-scope", scope.key);
   if (old && now - old.at < 10000) throw fail(429, "Wait before creating another pairing code.");
   if (old) {
@@ -149,7 +193,8 @@ router.post("/pairing-code", ...auth, manage, endpoint(async (req, res) => {
       write("code", old.hash, prev);
     }
   }
-  let code, hash;
+  let code;
+  let hash;
   do {
     code = String(crypto.randomInt(10000000, 100000000));
     hash = hashCode(code);
@@ -170,7 +215,8 @@ router.post("/pair", rateLimit({
   if (typeof b.code !== "string" || !/^\d{8}$/.test(b.code) || typeof b.installation_id !== "string" || !DEVICE.test(b.installation_id)) {
     throw fail(400, "Invalid pairing code or installation.");
   }
-  const hash = hashCode(b.code), grant = read("code", hash);
+  const hash = hashCode(b.code);
+  const grant = read("code", hash);
   if (!grant || grant.used || grant.expires <= Date.now()) throw fail(403, "Pairing code expired or already used.");
   // No awaits in this block: code consumption, replacement and scope selection are serial.
   grant.used = true;
@@ -183,9 +229,9 @@ router.post("/pair", rateLimit({
   const device_id = opaque();
   const secret = crypto.randomBytes(32).toString("base64url");
   const token = jwt.sign(
-    { purpose: "staging-print-agent", device: device_id, nonce: secret },
+    { purpose: "print-agent", device: device_id, nonce: secret },
     CONFIG.JWT_SECRET,
-    { expiresIn: "90d", issuer: "softwari-staging-print" }
+    { expiresIn: "90d", issuer: "softwari-print", audience: SERVER_ORIGIN }
   );
   const device = {
     device_id,
@@ -207,7 +253,8 @@ router.post("/pair", rateLimit({
 }));
 
 router.post("/revoke", ...auth, manage, endpoint(async (req, res) => {
-  const scope = await scopeFor(req), device = deviceOfScope(scope.key);
+  const scope = await scopeFor(req);
+  const device = deviceOfScope(scope.key);
   if (device) {
     device.revoked = true;
     write("device", device.device_id, device);
@@ -216,7 +263,9 @@ router.post("/revoke", ...auth, manage, endpoint(async (req, res) => {
 }));
 
 router.post("/jobs", ...auth, endpoint(async (req, res) => {
-  const scope = await scopeFor(req), b = req.body || {}, device = deviceOfScope(scope.key);
+  const scope = await scopeFor(req);
+  const b = req.body || {};
+  const device = deviceOfScope(scope.key);
   if (!device || b.device_id !== device.device_id) {
     throw fail(409, "Print station changed. Check Print Settings before reprinting.");
   }
@@ -239,12 +288,15 @@ router.post("/jobs", ...auth, endpoint(async (req, res) => {
       dot: p.dot === true
     };
   });
-  const q = queue(scope.key), accepted = [];
+  const q = queue(scope.key);
+  const accepted = [];
   if (q.jobs.length >= 1000 || q.jobs.reduce((n, j) => n + (j.payload ? Buffer.byteLength(j.payload.data) : 0), 0) + tickets.reduce((n, p) => n + Buffer.byteLength(p.data), 0) > 16 * 1024 * 1024) {
-    throw fail(429, "Staging print storage is full. Check job history before printing again.");
+    throw fail(429, "Print storage is full. Check job history before printing again.");
   }
   for (let i = 0; i < tickets.length; i++) {
-    const id = digest(`${scope.key}:${b.request_id}:${i}`), payload = tickets[i], content_hash = digest(JSON.stringify(payload));
+    const id = digest(`${scope.key}:${b.request_id}:${i}`);
+    const payload = tickets[i];
+    const content_hash = digest(JSON.stringify(payload));
     const old = q.jobs.find((j) => j.id === id);
     if (old && old.device_id !== device.device_id) {
       throw fail(409, "This ticket belongs to the previous print station. Check job history before reprinting.");
@@ -274,9 +326,18 @@ router.post("/jobs", ...auth, endpoint(async (req, res) => {
 function authenticateDevice(req, res, next) {
   try {
     const token = String(req.headers.authorization || "").replace(/^Bearer /, "");
-    const claims = jwt.verify(token, CONFIG.JWT_SECRET, { issuer: "softwari-staging-print" });
-    if (claims.purpose !== "staging-print-agent" || !DEVICE.test(claims.device || "")) throw new Error("bad device");
-    const device = read("device", claims.device), selected = device && deviceOfScope(device.key);
+    let claims;
+    try {
+      claims = jwt.verify(token, CONFIG.JWT_SECRET, { issuer: "softwari-print", audience: SERVER_ORIGIN });
+    } catch (error) {
+      if (!LEGACY_TOKENS) throw error;
+      claims = jwt.verify(token, CONFIG.JWT_SECRET, { issuer: "softwari-staging-print" });
+    }
+    if (!["print-agent", ...(LEGACY_TOKENS ? ["staging-print-agent"] : [])].includes(claims.purpose) || !DEVICE.test(claims.device || "")) {
+      throw new Error("bad device");
+    }
+    const device = read("device", claims.device);
+    const selected = device && deviceOfScope(device.key);
     if (!device || device.revoked || !selected || selected.device_id !== device.device_id || digest(token) !== device.token_hash) {
       throw new Error("revoked");
     }
@@ -304,7 +365,8 @@ router.get("/jobs/next", authenticateDevice, endpoint(async (req, res) => {
     if (!current || current.revoked || deviceOfScope(device.key)?.device_id !== device.device_id) {
       throw fail(401, "Device pairing was revoked.");
     }
-    const q = queue(device.key), now = Date.now();
+    const q = queue(device.key);
+    const now = Date.now();
     const job = q.jobs.find((j) => j.device_id === device.device_id && !j.result && (!j.leased_at || now - j.leased_at >= 30000));
     if (job) {
       job.leased_at = now;
@@ -318,7 +380,9 @@ router.get("/jobs/next", authenticateDevice, endpoint(async (req, res) => {
 }));
 
 router.post("/jobs/:id/result", authenticateDevice, endpoint(async (req, res) => {
-  const device = req.printDevice, q = queue(device.key), b = req.body || {};
+  const device = req.printDevice;
+  const q = queue(device.key);
+  const b = req.body || {};
   const job = q.jobs.find((j) => j.id === req.params.id && j.device_id === device.device_id);
   if (!job) throw fail(404, "Ticket not found for this device.");
   if (!RESULTS.has(b.status)) throw fail(400, "Invalid print result.");
@@ -337,7 +401,7 @@ router.post("/jobs/:id/result", authenticateDevice, endpoint(async (req, res) =>
 router.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
   const status = error.status || 503;
-  if (status >= 500) console.error("[staging-direct-print]", error.code || error.name);
+  if (status >= 500) console.error("[direct-print]", error.code || error.name);
   res.status(status).json({
     ok: false,
     message: error.status ? error.message : "Direct-print service temporarily unavailable. No browser fallback was attempted."

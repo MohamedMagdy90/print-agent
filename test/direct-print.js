@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { DirectPrintClient, JobJournal, validateJob, STAGING_ORIGIN } = require('../src/directPrint');
+const { DirectPrintClient, JobJournal, validateJob, normalizeServer } = require('../src/directPrint');
+const SERVER = 'https://pos.example.com';
 const { LaneManager } = require('../src/lanes');
 const credentials = { device_id: 'device_12345678', device_token: 'test_device_token_12345678901234567890', room: '1staging-erp.softwari.com', label: 'Till 1' };
 const log = { info() {}, warn() {}, error() {} };
@@ -42,8 +43,8 @@ test('pairing uses pinned HTTPS origin; credentials stay private and out of stat
     return json({ job: null });
   } });
   await assert.rejects(client.pair('123'), /8-digit/);
-  await client.pair('12345678');
-  assert(calls.every((c) => c.url.startsWith(STAGING_ORIGIN + '/api/v1/print-agent/')));
+  await client.pair('12345678', SERVER);
+  assert(calls.every((c) => c.url.startsWith(SERVER + '/api/v1/print-agent/')));
   assert.equal(calls[0].options.redirect, 'error');
   assert.equal(JSON.parse(calls[0].options.body).code, '12345678');
   assert.equal(calls[0].options.headers.Authorization, undefined);
@@ -51,7 +52,7 @@ test('pairing uses pinned HTTPS origin; credentials stay private and out of stat
   assert.equal(calls.find((c) => c.url.includes('/jobs/next')).options.headers.Authorization, `Bearer ${credentials.device_token}`);
   assert.equal(JSON.stringify(client.info()).includes(credentials.device_token), false);
   if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(dir, 'direct-print-device.json')).mode & 0o777, 0o600);
-  await assert.rejects(client.pair('12345678'), /Disconnect/);
+  await assert.rejects(client.pair('12345678', SERVER), /Disconnect/);
 });
 
 test('duplicate job is printed once, including after a restart and lost acknowledgement', async (t) => {
@@ -138,21 +139,21 @@ test('result acknowledgement retries after server failure without a second print
     if (url.includes('/result')) { acks++; return acks === 1 ? json({}, 503) : json({ ok: true }); }
     polls++; return json({ job: polls === 1 ? ticket : null });
   } });
-  await client.pair('12345678');
+  await client.pair('12345678', SERVER);
   await until(() => acks >= 2 && client.info().pendingResults === 0);
   assert.equal(prints, 1);
 });
 
 test('revoked credentials stop polling and do not leak tokens in errors', async (t) => {
   const { client } = setup(t, { request: async (url) => url.endsWith('/pair') ? json(credentials) : json({}, 401) });
-  await client.pair('12345678'); await until(() => client.info().state === 'revoked');
+  await client.pair('12345678', SERVER); await until(() => client.info().state === 'revoked');
   assert.equal(client.running, false);
   assert.equal(client.info().error.includes(credentials.device_token), false);
 });
 
 test('disconnection removes credentials and prevents automatic pairing on restart', async (t) => {
   const { client, dir } = setup(t, { request: async (url) => url.endsWith('/pair') ? json(credentials) : json({ job: null }) });
-  await client.pair('12345678'); client.disconnect();
+  await client.pair('12345678', SERVER); client.disconnect();
   assert.equal(fs.existsSync(path.join(dir, 'direct-print-device.json')), false);
   assert.equal(client.info().paired, false);
   client.start(); assert.equal(client.info().state, 'unpaired');
@@ -165,7 +166,7 @@ test('independent printers continue while another ticket is slow; concurrency st
   let fast = false;
   const { client } = setup(t, { submit: async (p) => { if (p.inv_no === 'slow') await slow; else fast = true; return { ok: true }; }, request: async (url) => url.endsWith('/pair') ? json(credentials) : url.includes('/result') ? json({ ok: true }) : json({ job: queue.shift() || null }) });
   queue[0].payload.inv_no = 'slow';
-  await client.pair('12345678'); await until(() => fast);
+  await client.pair('12345678', SERVER); await until(() => fast);
   assert(client.inflight.size <= 4); release();
 });
 
@@ -183,7 +184,7 @@ test('four-job concurrency cap is enforced even with a backlog', async (t) => {
   let started = 0;
   const { client } = setup(t, { submit: async () => { started++; await gate; return { ok: true }; }, request: async (url) => url.endsWith('/pair') ? json(credentials) : url.includes('/result') ? json({ ok: true }) : json({ job: queue.shift() || null }) });
   try {
-    await client.pair('12345678'); await until(() => started === 4);
+    await client.pair('12345678', SERVER); await until(() => started === 4);
     await sleep(50); assert.equal(started, 4); assert.equal(client.inflight.size, 4);
   } finally { release(); }
 });
@@ -248,4 +249,46 @@ test('pairing HTTP endpoint rejects cross-origin and rebinding requests, accepts
   assert.equal(changes, 0);
   assert.equal((await post({ 'X-Agent-Admin': '1' })).status, 200);
   assert.equal(changes, 1);
+});
+
+test('server address accepts HTTPS deployments and rejects insecure or credential-bearing URLs', () => {
+  assert.equal(normalizeServer('https://migrated-pos.example.com/'), 'https://migrated-pos.example.com');
+  assert.equal(normalizeServer('https://pos.example.com:8443'), 'https://pos.example.com:8443');
+  for (const value of ['', 'http://pos.example.com', 'https://name:pass@pos.example.com', 'https://pos.example.com/path', 'https://pos.example.com/?token=x', 'https://pos.example.com/#x']) assert.throws(() => normalizeServer(value));
+});
+
+test('chosen deployment is saved and reused after restart without sending credentials elsewhere', async (t) => {
+  const origin = 'https://migrated-pos.example.com';
+  const requests = [];
+  const request = async (url, options) => { requests.push({ url, options }); return url.endsWith('/pair') ? json(credentials) : json({ job: null }); };
+  const { client, dir } = setup(t, { request });
+  await client.pair('12345678', origin);
+  client.stop();
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'direct-print-device.json'), 'utf8')).server, origin);
+  const restored = new DirectPrintClient({ dataDir: dir, log, printers: async () => [], request });
+  t.after(() => restored.stop());
+  restored.start();
+  await until(() => requests.some((r) => r.url.includes('/jobs/next')));
+  assert.equal(restored.info().server, origin);
+  assert(requests.every((r) => r.url.startsWith(origin + '/')));
+  await assert.rejects(restored.pair('12345678', 'https://other.example.com'), /Disconnect/);
+  const before = requests.length;
+  await assert.rejects(restored.call('/jobs/next', { credentials: { ...credentials, server: 'https://other.example.com' } }));
+  assert.equal(requests.length, before);
+});
+
+test('invalid server address never sends a pairing code', async (t) => {
+  let calls = 0;
+  const { client } = setup(t, { request: async () => { calls++; return json(credentials); } });
+  await assert.rejects(client.pair('12345678', 'http://insecure.example.com'));
+  assert.equal(calls, 0);
+});
+
+test('legacy device pairing retains its previous server when upgraded', async (t) => {
+  const urls = [];
+  const { client, dir } = setup(t, { request: async (url) => { urls.push(url); return json({ job: null }); } });
+  fs.writeFileSync(path.join(dir, 'direct-print-device.json'), JSON.stringify(credentials));
+  client.start();
+  await until(() => urls.length > 0);
+  assert(urls.every((url) => url.startsWith('https://staging-pos.softwari.com/')));
 });

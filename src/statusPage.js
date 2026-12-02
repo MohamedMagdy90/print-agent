@@ -124,15 +124,16 @@ ol.steps b{font-weight:600}
   </section>
 
   <section aria-labelledby="direct-title">
-    <div class="sec-h"><h2 id="direct-title">Direct printing<em>staging preview · not released</em></h2><span class="badge warn">Opt-in only</span></div>
+    <div class="sec-h"><h2 id="direct-title">Direct printing<em>phone and tablet orders</em></h2></div>
     <div class="panel">
       <div id="direct-status"><span class="muted">Checking connection…</span></div>
-      <p class="hint">Connects this agent directly to staging, without keeping a POS tab open. Pair it with the same till in staging POS Print Settings. Existing local printing is unchanged. Do not install this test build on a live customer PC.</p>
+      <p class="hint">Connect this agent to your POS so phone and tablet tickets print even when the POS tab on this PC is closed. Existing local printing is unchanged.</p>
       <div class="row" id="direct-pair-controls" style="margin-top:14px">
-        <label class="f" style="max-width:240px" for="direct-code">Staging pairing code<input id="direct-code" type="text" inputmode="numeric" autocomplete="off" maxlength="8" placeholder="8 digits from staging POS" aria-describedby="direct-help"></label>
+        <label class="f" style="max-width:360px" for="direct-server">POS server address<input id="direct-server" type="url" autocomplete="off" placeholder="https://your-pos-address" aria-describedby="direct-help"></label>
+        <label class="f" style="max-width:240px" for="direct-code">Pairing code<input id="direct-code" type="text" inputmode="numeric" autocomplete="off" maxlength="8" placeholder="8 digits from POS Print Settings" aria-describedby="direct-help"></label>
         <button data-act="direct-pair">Connect this PC</button>
       </div>
-      <p class="hint" id="direct-help">Create a single-use code in staging POS Print Settings. Never enter a password here. This preview cannot connect to production.</p>
+      <p class="hint" id="direct-help">Copy the POS server address and create a single-use code in POS Print Settings. Never enter a password here. Pairing is tied to one business and till.</p>
       <div class="actions" id="direct-disconnect-controls" hidden><button class="ghost" data-act="direct-disconnect">Disconnect this PC</button></div>
     </div>
   </section>
@@ -312,19 +313,19 @@ ol.steps b{font-weight:600}
     var labels = {
       unpaired:'Not connected',
       pairing:'Connecting this PC…',
-      connecting:'Connecting to staging…',
-      online:'Connected to staging',
+      connecting:'Connecting to POS…',
+      online:'Connected to POS',
       reconnecting:'Connection interrupted · retrying',
       revoked:'Pairing refused or revoked',
       blocked:'Direct printing stopped safely'
     };
     var kind = online ? 'ok' : (state === 'blocked' || state === 'revoked') ? 'bad' : 'warn';
     var text = online
-      ? 'The agent is receiving jobs from staging directly. A POS browser tab is not needed for these jobs.'
-      : 'Local printing still works. Phone orders continue to use the existing POS-tab route until the complete staging integration is enabled.';
+      ? 'The agent receives tickets directly from your POS. A POS browser tab on this PC is not needed for these jobs.'
+      : 'Local printing still works. Connect this PC using the POS server address and pairing code in Print Settings.';
     var out = verdict(kind, Object.prototype.hasOwnProperty.call(labels, state) ? labels[state] : 'Not connected', text);
     if (d.paired) {
-      out += '<div class="meta"><div><span>Station</span><span>'+esc(d.label || '-')+'</span></div><div><span>POS room</span><span>'+esc(d.room || '-')+'</span></div><div><span>Active tickets</span><span>'+esc(d.activeJobs || 0)+'</span></div><div><span>Results awaiting confirmation</span><span>'+esc(d.pendingResults || 0)+'</span></div></div>';
+      out += '<div class="meta"><div><span>POS server</span><span title="'+esc(d.server||'')+'">'+esc(d.server||'-')+'</span></div><div><span>Station</span><span>'+esc(d.label || '-')+'</span></div><div><span>POS room</span><span>'+esc(d.room || '-')+'</span></div><div><span>Active tickets</span><span>'+esc(d.activeJobs || 0)+'</span></div><div><span>Results awaiting confirmation</span><span>'+esc(d.pendingResults || 0)+'</span></div></div>';
     }
     if (d.error) out += '<p class="err" style="margin-top:12px">'+esc(d.error)+'</p>';
     if (d.lastResult) {
@@ -406,12 +407,14 @@ ol.steps b{font-weight:600}
     if (act === 'test') p = api('test', { name: name }).then(function(r){ toast(r.result && r.result.ok ? 'Test page sent to '+name+' ('+(r.result.ms||0)+' ms)' : 'Test failed: '+((r.result&&r.result.message)||'unknown')); });
     else if (act === 'direct-pair') {
       var code = $('direct-code').value.trim();
-      if (!/^\\d{8}$/.test(code)) { toast('Enter the 8-digit staging pairing code.'); done(); return; }
+      if (!/^\\d{8}$/.test(code)) { toast('Enter the 8-digit pairing code.'); done(); return; }
+      var server=$('direct-server').value.trim();
+      if (!/^https:\\/\\//i.test(server)) { toast('Enter the HTTPS POS server address from Print Settings.'); done(); return; }
       $('direct-code').value = '';
-      p = api('direct-pair', { code: code }).then(function(){ toast('Connected to staging'); });
+      p = api('direct-pair', { code: code, server: server }).then(function(){ toast('Connected to POS'); });
     }
     else if (act === 'direct-disconnect') {
-      if (!confirm('Disconnect direct printing on this PC? Any ticket already printing will finish. Remove or revoke this PC in staging Print Settings as well.')) { done(); return; }
+      if (!confirm('Disconnect direct printing on this PC? Any ticket already printing will finish. Remove or revoke this PC in POS Print Settings as well.')) { done(); return; }
       p = api('direct-disconnect', {}).then(function(){ toast('Direct printing disconnected'); });
     }
     else if (act === 'refresh') p = api('refresh', {}).then(function(){ toast('Printer list refreshed'); });
