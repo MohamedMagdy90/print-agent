@@ -5,6 +5,9 @@
 #
 # This builds SoftwariPrintAgentSetup.exe, signs update.json with the UPDATE_SIGNING_KEY secret and
 # publishes a release. Every installed PC picks the new version up within 6 hours (signed, silent).
+# A stable version becomes "latest", which the POS download button and the install command always
+# point to, so no link ever needs editing. A test version (2.3.0-rc.3) is published as a
+# pre-release and never becomes latest.
 name: Release
 
 on:
@@ -73,8 +76,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp build/install.ps1 dist/install.ps1
+          # The POS download button, the install command and every installed PC use the "latest"
+          # release. Only stable versions may become latest; test builds (x.y.z-rc.N) never do.
+          if [[ "${VERSION}" == *-* ]]; then
+            channel=(--prerelease --latest=false)
+          else
+            channel=(--latest)
+          fi
           {
             echo "## Softwari Print Agent ${VERSION}"
+            if [[ "${VERSION}" == *-* ]]; then
+              echo
+              echo "**Test build.** Not offered by the download button or the install command, and installed PCs never update to it automatically."
+            fi
             cat <<'EOF'
 
           Installed PCs update themselves automatically within 6 hours (signed update, no prompts).
@@ -92,7 +106,24 @@ jobs:
           } > dist/notes.md
           gh release create "${GITHUB_REF_NAME}" \
             dist/SoftwariPrintAgentSetup.exe dist/SoftwariPrintAgentSetup.zip dist/update.json dist/update.json.sig dist/install.ps1 \
-            --title "Softwari Print Agent ${VERSION}" --notes-file dist/notes.md
+            --title "Softwari Print Agent ${VERSION}" --notes-file dist/notes.md "${channel[@]}"
+
+      - name: Check the latest download links now give this version
+        if: steps.exists.outputs.skip != 'true' && !contains(env.VERSION, '-')
+        run: |
+          for f in SoftwariPrintAgentSetup.zip install.ps1 update.json; do
+            want="/releases/download/${GITHUB_REF_NAME}/${f}"
+            loc=""
+            for attempt in $(seq 1 12); do
+              loc="$(curl -sI "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/${f}" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')"
+              case "${loc}" in *"${want}") break ;; esac
+              sleep 5
+            done
+            case "${loc}" in
+              *"${want}") echo "ok: latest/download/${f} -> ${GITHUB_REF_NAME}" ;;
+              *) echo "::error::latest/download/${f} points to '${loc}', not ${GITHUB_REF_NAME}. Fix the release before customers download it."; exit 1 ;;
+            esac
+          done
 
       - name: Reminder - submit the installer to Microsoft
         if: steps.exists.outputs.skip != 'true'

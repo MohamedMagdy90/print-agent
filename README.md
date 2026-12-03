@@ -27,7 +27,9 @@ powershell -NoExit -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePoin
    Every installed PC updates within 6 hours. There is no gradual rollout, so test on Windows first.
 3. The installer isn't code-signed yet. Submit `SoftwariPrintAgentSetup.exe` from each release to Microsoft at https://www.microsoft.com/wdsi/filesubmission ("Software developer"). The build summary on GitHub Actions shows this reminder.
 
-The install command and the POS download button always point to the latest stable release, so they never need changing.
+**Download links never need changing.** The POS download button, the install command and the updater always use GitHub's "latest" release:
+- A stable version becomes latest automatically, and the workflow checks that the links point to it.
+- A test version (for example `v2.3.0-rc.3`) is published as a pre-release. It never becomes latest, so customers never get it by accident.
 
 ## Development
 
