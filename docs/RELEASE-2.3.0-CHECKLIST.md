@@ -78,7 +78,7 @@ All numbers above come from a fast Linux test machine. Real POS PCs are slower a
   - `DIRECT_PRINT_ENABLED=true`
   - `DIRECT_PRINT_ORIGIN=https://<production POS domain>` (must be exactly the host the PCs use)
   - `DIRECT_PRINT_ALLOWED_DATABASES=<pilot tenant databases, comma separated>`. Start with one restaurant.
-  - `DIRECT_PRINT_DOWNLOAD_URL`: **leave unset.** The Print Settings download button then always gets the latest stable release (`releases/latest/download/SoftwariPrintAgentSetup.zip`). Remove any old value pinned to a version (for example `v2.3.0-staging.1` or `staging-2.3.0-1`).
+  - `DIRECT_PRINT_DOWNLOAD_URL`: **no longer used.** The Print Settings download button always uses the latest stable release (`releases/latest/download/SoftwariPrintAgentSetup.zip`). An old value is ignored, and the API logs a warning. You can remove it.
   - `DIRECT_PRINT_ACCEPT_LEGACY_TOKENS=false`
   - `DIRECT_PRINT_DATA_DIR=<persistent folder that is backed up>`
   - Keep `JWT_SECRET` unchanged. Changing it unpairs every print PC.
@@ -95,7 +95,9 @@ All numbers above come from a fast Linux test machine. Real POS PCs are slower a
 
 ## 6. Publishing 2.3.0 (only after sections 3–5)
 
-Publishing reaches every installed PC within 6 hours, and there is no staged rollout. For a pilot, use a `2.3.0-rc.3` pre-release (manual channel, no automatic updates) on pilot PCs first.
+Publishing reaches every installed PC within 6 hours, and there is no staged rollout. For a pilot, tag `v2.3.0-rc.3` first. The workflow publishes any version containing `-` as a pre-release that never becomes "latest", so the download button, the install command and installed PCs ignore it. Install it on pilot PCs by hand.
+
+The download links never need editing. After each stable release the workflow checks that `latest/download/SoftwariPrintAgentSetup.zip`, `install.ps1` and `update.json` point to the new version, and the build fails visibly if they don't.
 
 1. [ ] Commit, then `git tag v2.3.0 && git push origin v2.3.0`. The workflow builds, signs and publishes the release as Latest.
 2. [ ] Check the release has `SoftwariPrintAgentSetup.exe`, `.zip`, `update.json`, `update.json.sig` and `install.ps1`.

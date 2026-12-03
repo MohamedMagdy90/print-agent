@@ -402,9 +402,10 @@ function check(name, value) {
     !moduleObject.exports.blocksLegacyRoom("1staging-erp.softwari.com")
   );
   check(
-    "installation metadata follows deployment configuration",
+    "server address follows deployment; an old pinned download link is ignored (always latest)",
     state.body.server_url === serverOrigin &&
-      state.body.download_url === process.env.DIRECT_PRINT_DOWNLOAD_URL
+      state.body.download_url ===
+        "https://github.com/MohamedMagdy90/print-agent/releases/latest/download/SoftwariPrintAgentSetup.zip"
   );
   const savedDownload = process.env.DIRECT_PRINT_DOWNLOAD_URL;
   delete process.env.DIRECT_PRINT_DOWNLOAD_URL;

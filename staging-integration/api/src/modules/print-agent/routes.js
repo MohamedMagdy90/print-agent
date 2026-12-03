@@ -35,18 +35,13 @@ const ALLOWED_DBS = process.env.DIRECT_PRINT_ALLOWED_DATABASES
   ? new Set(process.env.DIRECT_PRINT_ALLOWED_DATABASES.split(",").map((s) => s.trim()).filter(Boolean))
   : null;
 const LEGACY_TOKENS = process.env.DIRECT_PRINT_ACCEPT_LEGACY_TOKENS === "true";
-// "Download Print Agent" in Print Settings. Default: GitHub's latest stable release (pre-releases
-// are skipped), so the button never goes stale. Set DIRECT_PRINT_DOWNLOAD_URL only to pin a test build.
-const LATEST_DOWNLOAD = "https://github.com/MohamedMagdy90/print-agent/releases/latest/download/SoftwariPrintAgentSetup.zip";
-const DOWNLOAD_URL = (() => {
-  if (!process.env.DIRECT_PRINT_DOWNLOAD_URL) return LATEST_DOWNLOAD;
-  try {
-    const url = new URL(process.env.DIRECT_PRINT_DOWNLOAD_URL);
-    return url.protocol === "https:" && !url.username && !url.password ? url.href : LATEST_DOWNLOAD;
-  } catch (e) {
-    return LATEST_DOWNLOAD;
-  }
-})();
+// "Download Print Agent" in Print Settings: always GitHub's latest stable release. GitHub resolves
+// this address to the newest published version (pre-releases are skipped), so it never needs
+// editing. Deliberately not configurable: an old pinned value would hand out an outdated agent.
+const DOWNLOAD_URL = "https://github.com/MohamedMagdy90/print-agent/releases/latest/download/SoftwariPrintAgentSetup.zip";
+if (process.env.DIRECT_PRINT_DOWNLOAD_URL && process.env.DIRECT_PRINT_DOWNLOAD_URL !== DOWNLOAD_URL) {
+  console.warn("[direct-print] DIRECT_PRINT_DOWNLOAD_URL is ignored; the download button always uses the latest release");
+}
 const TTL = 120000;
 // Capacity: tickets still waiting/printing per till (a full dinner rush on 50 printers is far
 // below this), finished history kept for status/follow-up, printers per paired PC.

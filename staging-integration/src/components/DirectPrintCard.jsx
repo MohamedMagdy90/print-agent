@@ -5,6 +5,7 @@ import {
   directStatus,
   DIRECT_PRINT_ENABLED,
   DIRECT_PRINT_SERVER,
+  LATEST_AGENT_DOWNLOAD,
 } from "../helpers/DirectPrinting";
 
 export default function DirectPrintCard() {
@@ -86,10 +87,8 @@ export default function DirectPrintCard() {
   const activeCode = code && Date.now() < code.expires_at;
   const server = status?.server_url || DIRECT_PRINT_SERVER;
 
-  // Only render an administrator-configured HTTPS installer link, never a script URL.
-  const downloadUrl = /^https:\/\/[^\s]+$/i.test(status?.download_url || "")
-    ? status.download_url
-    : null;
+  // Always the latest stable release: never a link that has to be edited for each new version.
+  const downloadUrl = LATEST_AGENT_DOWNLOAD;
 
   return (
     <section className="mt-5 rounded-2xl border border-gray-200 bg-white p-5 shadow-sm sm:p-6">
@@ -157,18 +156,12 @@ export default function DirectPrintCard() {
       </div>
 
       <div className="mt-4 flex flex-wrap gap-3">
-        {downloadUrl ? (
-          <a
-            href={downloadUrl}
-            className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-800"
-          >
-            Download Print Agent
-          </a>
-        ) : (
-          <span className="self-center text-xs text-gray-500">
-            Installer download is not configured yet.
-          </span>
-        )}
+        <a
+          href={downloadUrl}
+          className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-800"
+        >
+          Download Print Agent (latest version)
+        </a>
 
         <button
           type="button"
@@ -191,12 +184,10 @@ export default function DirectPrintCard() {
         )}
       </div>
 
-      {downloadUrl && (
-        <p className="mt-2 text-xs text-gray-500">
-          After downloading: extract the zip and run SoftwariPrintAgentSetup.exe. If Windows shows
-          "Windows protected your PC", click More info, then Run anyway. The agent then updates itself.
-        </p>
-      )}
+      <p className="mt-2 text-xs text-gray-500">
+        After downloading: extract the zip and run SoftwariPrintAgentSetup.exe. If Windows shows
+        "Windows protected your PC", click More info, then Run anyway. The agent then updates itself.
+      </p>
 
       {activeCode && (
         <div className="mt-4 rounded-xl border border-gray-200 bg-gray-50 p-4">
