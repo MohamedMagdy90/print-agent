@@ -3,7 +3,12 @@
  * Direct-print protocol (not enabled until paired by the local administrator).
  * POST /pair { code, installation_id, name, version, printers } ->
  *   { device_id, device_token, label, room }
- * GET /jobs/next?wait=20 (device Bearer token) -> { job: null | Job }
+ * POST /inventory (device Bearer token) { printers: [{ printerName }] (max 500) } -> { ok: true }
+ *   sent when the printer list changes and every 10 min (older servers: ?printers= on /jobs/next)
+ * GET /jobs/next?wait=20&max=10 (same token) -> { job: null | Job, jobs?: Job[], renew_token? }
+ *   jobs = up to `max` leased jobs (older servers send only `job`). renew_token = a fresh device
+ *   key; the agent saves it before using it, and the server keeps accepting the old key until the
+ *   new one is used, so a crash in between never locks the PC out.
  * POST /jobs/:id/result (same token) { status, reason?, message? } -> { ok: true }
  * Job: { id, created_at, expires_at, payload: { printer, data, inv_no?, dot?, type? } }.
  * Server must authenticate the pairing code, scope devices/jobs to one tenant+till, lease each
@@ -20,7 +25,15 @@ const MAX_RESPONSE = 2 * 1024 * 1024;
 const MAX_AGE = 120000;
 const SAFE_ID = /^[a-zA-Z0-9_-]{8,128}$/;
 const validId = (value) => typeof value === 'string' && SAFE_ID.test(value);
+const TOKEN = /^[a-zA-Z0-9_.~-]{32,512}$/;
 const TERMINAL = new Set(['printed', 'failed', 'expired', 'uncertain']);
+/** Tickets being printed at once. Each printer's lane still prints its own tickets in order. */
+const MAX_INFLIGHT = 32;
+/** Jobs requested per poll. */
+const BATCH = 10;
+const MAX_PRINTERS = 500;
+const INVENTORY_REFRESH_MS = 30000; // re-read the local printer list at most this often
+const INVENTORY_RESEND_MS = 10 * 60 * 1000; // re-send an unchanged list this often
 
 function normalizeServer(value) {
   let url;
@@ -178,7 +191,7 @@ function validCredentials(value) {
     value &&
     validId(value.device_id) &&
     typeof value.device_token === 'string' &&
-    /^[a-zA-Z0-9_.~-]{32,512}$/.test(value.device_token) &&
+    TOKEN.test(value.device_token) &&
     typeof value.room === 'string' &&
     value.room.length > 0 &&
     value.room.length <= 255
@@ -206,6 +219,11 @@ class DirectPrintClient {
     this.error = null;
     this.lastContactAt = null;
     this.lastResult = null;
+    this.inventory = null; // { at, list }
+    this.inventorySent = null; // { at, key }
+    this.inventoryMode = 'post'; // 'query' for servers without POST /inventory
+    this.inventoryRetryAt = 0;
+    this.renewedAt = null;
   }
 
   info() {
@@ -219,6 +237,8 @@ class DirectPrintClient {
       error: this.error,
       lastContactAt: this.lastContactAt,
       activeJobs: this.inflight.size,
+      printersShared: this.inventorySent ? this.inventory?.list.length || 0 : 0,
+      keyRenewedAt: this.renewedAt,
       lastResult: this.lastResult,
       pendingResults: this.journal && this.credentials
         ? this.journal.pending(this.credentials.device_id).length
@@ -266,7 +286,7 @@ class DirectPrintClient {
           installation_id: this.installationId(),
           name: 'Softwari Print Agent',
           version: VERSION,
-          printers: await this.printers()
+          printers: (await this.printers()).slice(0, MAX_PRINTERS)
         }
       });
       if (!validCredentials(value)) throw new Error('The server returned an invalid device pairing');
@@ -316,6 +336,8 @@ class DirectPrintClient {
     this.error = null;
     this.lastContactAt = null;
     this.lastResult = null;
+    this.inventorySent = null;
+    this.inventoryMode = 'post';
     return this.info();
   }
 
@@ -480,15 +502,14 @@ class DirectPrintClient {
           if (!alive()) return;
           await this.acknowledge(entry, credentials);
         }
-        if (this.inflight.size >= 4) {
+        if (this.inflight.size >= MAX_INFLIGHT) {
           await Promise.race(this.inflight.values());
           continue;
         }
-        const inventory = typeof this.printers === 'function' ? await this.printers() : null;
-        const printerQuery = inventory
-          ? `&printers=${encodeURIComponent(JSON.stringify(inventory.slice(0, 50)))}`
-          : '';
-        const response = await this.call(`/jobs/next?wait=20${printerQuery}`, { credentials });
+        const printerQuery = await this.syncInventory(credentials);
+        if (!alive()) return;
+        const max = Math.min(BATCH, MAX_INFLIGHT - this.inflight.size);
+        const response = await this.call(`/jobs/next?wait=20&max=${max}${printerQuery}`, { credentials });
         if (!alive()) return;
         if (!response || !Object.prototype.hasOwnProperty.call(response, 'job')) {
           throw new Error('Invalid direct-print server response');
@@ -496,26 +517,25 @@ class DirectPrintClient {
         this.state = 'online';
         this.error = null;
         failures = 0;
-        if (response.job === null) {
-          await this.pause(250, generation);
-          continue;
+        if (response.renew_token !== undefined) this.renew(credentials, response.renew_token);
+        const jobs = Array.isArray(response.jobs) ? response.jobs.slice(0, max) : response.job ? [response.job] : [];
+        let started = 0;
+        for (const job of jobs) {
+          validateJob(job);
+          if (this.inflight.has(job.id)) continue; // still printing; the server re-leased it
+          const promise = this.receive(job, credentials)
+            .catch((error) => {
+              if (alive()) {
+                this.state = 'blocked';
+                this.error = error.message;
+                this.stop();
+              }
+            })
+            .finally(() => this.inflight.delete(job.id));
+          this.inflight.set(job.id, promise);
+          started += 1;
         }
-        const job = response.job;
-        validateJob(job);
-        if (this.inflight.has(job.id)) {
-          await this.pause(250, generation);
-          continue;
-        }
-        const promise = this.receive(job, credentials)
-          .catch((error) => {
-            if (alive()) {
-              this.state = 'blocked';
-              this.error = error.message;
-              this.stop();
-            }
-          })
-          .finally(() => this.inflight.delete(job.id));
-        this.inflight.set(job.id, promise);
+        if (!started) await this.pause(250, generation);
       } catch (error) {
         if (!alive()) return;
         this.error = error.message;
@@ -529,6 +549,72 @@ class DirectPrintClient {
         await this.pause(delay + Math.floor(Math.random() * delay / 4), generation);
       }
     }
+  }
+
+  /** Local printer list, re-read at most every 30 s (listing Windows printers is not free). */
+  async localPrinters() {
+    if (typeof this.printers !== 'function') return null;
+    if (this.inventory && Date.now() - this.inventory.at < INVENTORY_REFRESH_MS) return this.inventory.list;
+    const list = (await this.printers()).slice(0, MAX_PRINTERS);
+    this.inventory = { at: Date.now(), list };
+    return list;
+  }
+
+  /**
+   * Keep the server's copy of this PC's printers current: sent when it changes and every 10 min.
+   * Returns a query suffix only for older servers that take the list on /jobs/next (max 50).
+   */
+  async syncInventory(credentials) {
+    const list = await this.localPrinters();
+    if (!list) return '';
+    const legacy = () => `&printers=${encodeURIComponent(JSON.stringify(list.slice(0, 50)))}`;
+    if (this.inventoryMode === 'query' && Date.now() < this.inventoryRetryAt) return legacy();
+    const key = JSON.stringify(list);
+    const sent = this.inventorySent;
+    if (this.inventoryMode === 'post' && sent && sent.key === key && Date.now() - sent.at < INVENTORY_RESEND_MS) return '';
+    if (Date.now() < this.inventoryRetryAt && this.inventoryMode === 'post') return '';
+    try {
+      const r = await this.call('/inventory', { method: 'POST', body: { printers: list }, credentials, timeout: 15000 });
+      if (!r || r.ok !== true) throw new Error('Printer list was not accepted by the server');
+      this.inventoryMode = 'post';
+      this.inventorySent = { at: Date.now(), key };
+      this.inventoryRetryAt = 0;
+      return '';
+    } catch (error) {
+      if ([401, 403].includes(error.status)) throw error; // revoked: the loop stops
+      if (error.status !== 404) {
+        // Server busy or unreachable: printing must not wait for the printer list. Retry in 1 min.
+        this.inventoryRetryAt = Date.now() + 60000;
+        return '';
+      }
+      // Older server without POST /inventory: send the list with each poll; ask again in an hour.
+      if (this.inventoryMode !== 'query' && list.length > 50) {
+        this.log.warn(`print server takes only 50 printers; ${list.length - 50} cannot get phone orders until it is updated`);
+      }
+      this.inventoryMode = 'query';
+      this.inventoryRetryAt = Date.now() + 3600000;
+      return legacy();
+    }
+  }
+
+  /**
+   * The server sent a fresh device key. Save it first, use it after. If saving fails the old key
+   * keeps working (the server accepts it until the new one is used) and a later poll offers a
+   * new key again - a crash at any point can never lock this PC out.
+   */
+  renew(credentials, token) {
+    if (credentials !== this.credentials) return;
+    if (typeof token !== 'string' || !TOKEN.test(token) || token === credentials.device_token) return;
+    const next = { ...credentials, device_token: token };
+    try {
+      atomicWrite(this.file, next);
+    } catch (error) {
+      this.log.warn('could not save the renewed print-server key; keeping the current one for now');
+      return;
+    }
+    this.credentials = next;
+    this.renewedAt = Date.now();
+    this.log.info('print-server device key renewed');
   }
 
   pause(ms, generation) {

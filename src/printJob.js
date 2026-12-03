@@ -21,10 +21,15 @@ function escapeHtml(s) {
   return String(s || '').replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
 }
 
+/** Extra time the agent allows a render beyond its in-browser limit before it restarts the renderer. */
+const STUCK_GRACE_MS = 5000;
+
 class Renderer {
   constructor(log) {
     this.log = log;
     const cfg = config.get();
+    // Load test (test/load-test.js, 50 printers, ~15 tickets/s): 2 pages kept the busiest printer
+    // at p90 0.55 s; 4 pages made renders compete for the same browser (p90 7-8 s). Keep 2.
     this.pages = Math.max(1, Math.min(4, Number(cfg.render.pages) || 2));
     this.worker = new WorkerProcess({
       role: 'render',
@@ -48,27 +53,45 @@ class Renderer {
       .catch((error) => this.log.error('renderer could not start:', error.message));
   }
 
-  async render(payload) {
+  /**
+   * @param payload  render request
+   * @param deadline epoch ms after which the ticket is worthless (its 2-minute lifetime); waiting
+   *                 for a free page never goes past it.
+   */
+  async render(payload, deadline) {
     const cfg = config.get();
     const recycleAfter = Number(cfg.render.recycleAfterJobs) || 400;
-    if (this.worker.stats.served - this.sinceStart >= recycleAfter && this.worker.inflight === 0) {
+    const idle = this.worker.inflight === 0 && this.worker.waiting.length === 0;
+    if (idle && this.worker.stats.served - this.sinceStart >= recycleAfter) {
       // A fresh browser every few hundred tickets keeps memory flat on PCs that never reboot.
       this.sinceStart = this.worker.stats.served;
       this.log.info('recycling renderer');
       this.worker.stop();
     }
     const timeout = Number(cfg.render.timeoutMs) || 15000;
-    const full = Object.assign({ assetTimeoutMs: Number(cfg.render.assetTimeoutMs) || 4000 }, payload);
+    const full = Object.assign({ assetTimeoutMs: Number(cfg.render.assetTimeoutMs) || 4000, renderTimeoutMs: timeout }, payload);
+    const attempt = () => {
+      const queueTimeoutMs = deadline ? Math.max(1000, deadline - Date.now()) : 0;
+      return this.worker.request('render', full, timeout + STUCK_GRACE_MS, { queueTimeoutMs });
+    };
     try {
-      return await this.worker.request('render', full, timeout);
+      return await attempt();
     } catch (error) {
-      // A renderer crash is never the printer's fault and nothing reached the printer:
-      // one immediate retry on a fresh renderer is safe.
-      if (error instanceof WorkerError && ['crashed', 'killed', 'timeout'].includes(error.kind)) {
+      if (error instanceof WorkerError && error.kind === 'queue_timeout') {
+        throw err('expired', 'ticket waited too long for the renderer and was not printed');
+      }
+      if (error instanceof WorkerError && error.kind === 'render_timeout') {
+        // This ticket itself is slow (huge/broken HTML). Retrying would double the load in a rush.
+        throw err('render_failed', error.message);
+      }
+      // The renderer process died (crash, or replaced because it stopped answering). Nothing
+      // reached the printer and it was not this ticket's fault: one retry on a fresh renderer.
+      if (error instanceof WorkerError && ['crashed', 'killed', 'timeout'].includes(error.kind) && !(deadline && Date.now() >= deadline)) {
         this.log.warn(`render ${error.kind}; retrying once on a fresh renderer`);
         try {
-          return await this.worker.request('render', full, timeout);
+          return await attempt();
         } catch (again) {
+          if (again instanceof WorkerError && again.kind === 'queue_timeout') throw err('expired', 'ticket waited too long for the renderer and was not printed');
           throw err('render_failed', again.message);
         }
       }
@@ -144,6 +167,9 @@ class Executor {
 
   async execute(job) {
     const prof = job.profile;
+    // When this ticket stops being worth printing (lane TTL or the server's expiry).
+    const ttl = Number(config.get().print.jobTtlMs) || 120000;
+    const deadline = Math.min(job.expiresAt || Infinity, (job.at || Date.now()) + ttl);
     if (job.kind === 'drawer') return { route: (await this.sendBytes(prof, drawerKick(prof.drawerPin), 'Cash drawer')).route };
     if (job.kind === 'raw') return { route: (await this.sendBytes(prof, job.bytes, job.doc)).route };
     if (job.kind === 'text' && prof.mode === 'escpos') {
@@ -167,7 +193,7 @@ class Executor {
         dots: prof.dots,
         output: 'escpos',
         escpos: { darkness: prof.darkness, cut: prof.cut, feedLines: prof.feedLines },
-      });
+      }, deadline);
       const renderMs = Date.now() - t0;
       const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       return { route: (await this.sendBytes(prof, buf, job.doc)).route, renderMs };
@@ -184,7 +210,7 @@ class Executor {
     const cssWidth = Math.max(120, Math.round((caps.horzRes * 96) / caps.dpiX));
     const dots = Math.max(64, Math.min(caps.horzRes, Math.round(cssWidth * 3)));
     const t0 = Date.now();
-    const image = await this.renderer.render({ html, baseUrl: job.baseUrl, cssWidth, dots, output: 'gray' });
+    const image = await this.renderer.render({ html, baseUrl: job.baseUrl, cssWidth, dots, output: 'gray' }, deadline);
     const renderMs = Date.now() - t0;
     try {
       const r = await this.spool.gdi(prof.name, image, job.doc);

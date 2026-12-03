@@ -76,7 +76,7 @@ app.use(
   express.raw({ type: "application/json" })
 );
 app.use((req, res, next) => {
-  if (process.env.DIRECT_PRINT_ENABLED === "true" && req.path === "/api/v1/print-agent/jobs") return next();
+  if (process.env.DIRECT_PRINT_ENABLED === "true" && ["/api/v1/print-agent/jobs", "/api/v1/print-agent/inventory"].includes(req.path)) return next();
   return express.json()(req, res, next);
 });
 app.use(express.urlencoded({ extended: true }));

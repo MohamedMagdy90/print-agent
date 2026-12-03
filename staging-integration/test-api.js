@@ -274,6 +274,119 @@ function check(name, value) {
     state.body.recent[0].status === "printed" &&
       !JSON.stringify(state.body).includes(pair.body.device_token)
   );
+  // --- 50+ printers, batching, capacity, phone follow-up, key renewal ---
+  const sha = (v) => require("node:crypto").createHash("sha256").update(String(v)).digest("hex");
+  const deviceFile = path.join(temp, `device-${sha(pair.body.device_id)}.json`);
+  const queueFile = path.join(temp, `queue-${sha("pos_staging-erp.softwari.com_db:1")}.json`);
+  const editJson = (file, change) => {
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    change(data);
+    fs.writeFileSync(file, JSON.stringify(data));
+  };
+  const station = (i) => `Station ${String(i).padStart(2, "0")}`;
+  const inventory = [{ printerName: "Kitchen" }, ...Array.from({ length: 60 }, (_, i) => ({ printerName: station(i + 1) }))];
+  const inv = await request("/inventory", { printers: inventory }, bearer);
+  check("agent uploads more than 50 printers", inv.status === 200 && inv.body.ok === true && inv.body.printers === 61);
+  const fan = await request("/jobs", {
+    request_id: "test_request_fanout_1",
+    device_id: pair.body.device_id,
+    tickets: Array.from({ length: 45 }, (_, i) => ({ printer: station(i + 16), data: `T${i}`, type: "text", inv_no: `T${i}` }))
+  });
+  check("one order reaches 45 printers, up to Station 60", fan.status === 202 && fan.body.jobs.length === 45);
+  check("phone is told the print PC is online", fan.body.online === true);
+  const firstLease = await request("/jobs/next?wait=0&max=10", null, bearer);
+  check(
+    "new agents lease up to 10 tickets per poll",
+    firstLease.body.jobs.length === 10 && firstLease.body.job.id === firstLease.body.jobs[0].id
+  );
+  const legacyLease = await request("/jobs/next?wait=0", null, bearer);
+  check("older agents still get one ticket and no list", Boolean(legacyLease.body.job) && legacyLease.body.jobs === undefined);
+  const leasedIds = new Set([...firstLease.body.jobs.map((j) => j.id), legacyLease.body.job.id]);
+  for (;;) {
+    const r = await request("/jobs/next?wait=0&max=10", null, bearer);
+    if (!r.body.jobs.length) break;
+    for (const j of r.body.jobs) leasedIds.add(j.id);
+  }
+  check("every ticket leased exactly once", leasedIds.size === 45 && fan.body.jobs.every((id) => leasedIds.has(id)));
+  for (let i = 0; i < fan.body.jobs.length; i++) {
+    await request(`/jobs/${fan.body.jobs[i]}/result`, i === 1 ? { status: "failed", reason: "printer_offline" } : { status: "printed" }, bearer);
+  }
+  const follow = await request("/jobs/results", { ids: fan.body.jobs.slice(0, 3) });
+  const failedOne = follow.body.jobs?.find((j) => j.id === fan.body.jobs[1]);
+  check(
+    "phone sees the final state of its own tickets",
+    follow.status === 200 && follow.body.jobs.length === 3 && failedOne.status === "failed" && failedOne.reason === "printer_offline"
+  );
+  const foreign = await request("/jobs/results", { ids: fan.body.jobs.slice(0, 3) }, "Session other");
+  check("another business cannot read this till's tickets", foreign.status === 200 && foreign.body.jobs.length === 0);
+  check("follow-up rejects malformed ticket ids", (await request("/jobs/results", { ids: ["../x"] })).status === 400);
+
+  const batchOf = (n, tag) => ({
+    request_id: `test_request_${tag}`,
+    device_id: pair.body.device_id,
+    tickets: Array.from({ length: n }, (_, i) => ({ printer: "Kitchen", data: `${tag}-${i}`, type: "text" }))
+  });
+  let accepted = true;
+  for (let k = 0; k < 5; k++) accepted = accepted && (await request("/jobs", batchOf(100, `cap_${k}_x`))).status === 202;
+  check("500 waiting tickets accepted (print PC off during a rush)", accepted);
+  const over = await request("/jobs", batchOf(1, "cap_over_x"));
+  check("ticket 501 refused with a clear message", over.status === 429 && /not taking tickets/.test(over.body.message));
+  editJson(queueFile, (q) => {
+    for (const j of q.jobs) if (!j.result) j.expires_at = Date.now() - 1;
+  });
+  check("finished tickets never block new ones", (await request("/jobs", batchOf(1, "cap_after_x"))).status === 202);
+  editJson(queueFile, (q) => {
+    const old = Array.from({ length: 700 }, (_, i) => ({
+      id: sha(`old-${i}`),
+      device_id: pair.body.device_id,
+      created_at: Date.now() - 3600000,
+      expires_at: Date.now() - 3600000,
+      result: { status: "printed", reason: "" }
+    }));
+    q.jobs = [...old, ...q.jobs];
+  });
+  await request("/jobs", batchOf(1, "history_x"));
+  const stored = JSON.parse(fs.readFileSync(queueFile, "utf8")).jobs;
+  check(
+    "history keeps the newest 1000 finished tickets and every waiting one",
+    stored.filter((j) => j.result).length === 1000 &&
+      stored.filter((j) => !j.result).length === 2 &&
+      !stored.some((j) => j.id === sha("old-0"))
+  );
+  editJson(deviceFile, (d) => {
+    d.last_seen = Date.now() - 60000;
+  });
+  const offline = await request("/jobs", batchOf(1, "offline_x"));
+  check("phone is told when the print PC is offline", offline.status === 202 && offline.body.online === false && offline.body.expires_in === 120000);
+
+  const jwtLib = deps("jsonwebtoken");
+  const oldToken = jwtLib.sign(
+    { purpose: "print-agent", device: pair.body.device_id, nonce: "aged-key", iat: Math.floor(Date.now() / 1000) - 46 * 86400 },
+    "isolated-test-secret-not-a-real-signing-key",
+    { expiresIn: "90d", issuer: "softwari-print", audience: serverOrigin }
+  );
+  editJson(deviceFile, (d) => {
+    d.token_hash = sha(oldToken);
+  });
+  const oldBearer = "Bearer " + oldToken;
+  const t0 = Date.now();
+  const offer = await request("/jobs/next?wait=20&max=10", null, oldBearer);
+  check(
+    "a 46-day-old key is offered a fresh one, answered at once",
+    offer.status === 200 && typeof offer.body.renew_token === "string" && Date.now() - t0 < 3000
+  );
+  check("the fresh key is not re-issued on every poll", (await request("/jobs/next?wait=0&max=10", null, oldBearer)).body.renew_token === undefined);
+  const newBearer = "Bearer " + offer.body.renew_token;
+  const afterSwitch = await request("/jobs/next?wait=0&max=10", null, newBearer);
+  check("renewed key works and is not renewed again", afterSwitch.status === 200 && afterSwitch.body.renew_token === undefined);
+  check("old key still accepted for requests already on the way", (await request("/jobs/next?wait=0&max=10", null, oldBearer)).status === 200);
+  editJson(deviceFile, (d) => {
+    d.previous_until = Date.now() - 1;
+  });
+  check("old key rejected after the grace window", (await request("/jobs/next?wait=0", null, oldBearer)).status === 401);
+  check("renewed key keeps working", (await request("/jobs/next?wait=0", null, newBearer)).status === 200);
+  check("unknown key for the same device rejected", (await request("/jobs/next?wait=0", null, bearer)).status === 401);
+
   check(
     "manager revokes pairing",
     (
@@ -282,7 +395,7 @@ function check(name, value) {
   );
   check(
     "revoked agent rejected",
-    (await request("/jobs/next?wait=0", null, bearer)).status === 401
+    (await request("/jobs/next?wait=0", null, newBearer)).status === 401
   );
   check(
     "revocation restores legacy path",
@@ -293,6 +406,20 @@ function check(name, value) {
     state.body.server_url === serverOrigin &&
       state.body.download_url === process.env.DIRECT_PRINT_DOWNLOAD_URL
   );
+  const savedDownload = process.env.DIRECT_PRINT_DOWNLOAD_URL;
+  delete process.env.DIRECT_PRINT_DOWNLOAD_URL;
+  const defaults = { exports: {} };
+  vm.runInThisContext(
+    "(function(require,module,exports,__dirname){" + source + "\n})"
+  )(requireModule, defaults, defaults.exports, apiRoot + "/src/modules/print-agent");
+  app.use("/api/v1/print-agent-default", defaults.exports);
+  const defaultStatus = await request("-default/status"); // -> /api/v1/print-agent-default/status
+  check(
+    "download button defaults to the latest stable release",
+    defaultStatus.body.download_url ===
+      "https://github.com/MohamedMagdy90/print-agent/releases/latest/download/SoftwariPrintAgentSetup.zip"
+  );
+  process.env.DIRECT_PRINT_DOWNLOAD_URL = savedDownload;
   const savedEnabled = process.env.DIRECT_PRINT_ENABLED;
   delete process.env.DIRECT_PRINT_ENABLED;
   const disabled = { exports: {} };

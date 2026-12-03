@@ -45,7 +45,10 @@ class SpoolPool {
   }
 
   status(name) {
-    return this.discovery.request('status', { name }, 5000);
+    // One discovery worker serves every printer. In a rush with many driver printers, a status
+    // check that cannot start within 3 s is skipped (callers treat that as "unknown" and print)
+    // instead of piling up until the worker is restarted.
+    return this.discovery.request('status', { name }, 5000, { queueTimeoutMs: 3000 });
   }
 
   caps(name) {

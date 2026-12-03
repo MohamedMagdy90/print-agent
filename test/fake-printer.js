@@ -71,7 +71,8 @@ function start(opts) {
       }
       const d = decode(buf);
       n += 1;
-      const png = toPng(d.rasters);
+      // opts.png === false: load tests skip the (slow, pure-JS) PNG encoding.
+      const png = opts.png === false ? null : toPng(d.rasters);
       const file = path.join(opts.out, `job-${String(n).padStart(3, '0')}.png`);
       if (png) fs.writeFileSync(file, png);
       const summary = {
@@ -83,6 +84,7 @@ function start(opts) {
         cuts: d.cuts,
         drawer: d.drawer,
         file: png ? file : null,
+        at: Date.now(),
       };
       jobs.push(summary);
       if (opts.onJob) opts.onJob(summary);

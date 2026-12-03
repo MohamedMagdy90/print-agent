@@ -4,6 +4,11 @@
  * Anything that can hang or crash (the HTML renderer, a Windows printer driver) runs in one of
  * these. A request that misses its deadline gets the whole process tree killed, and a fresh one
  * starts on the next request. The agent never waits on native code.
+ *
+ * The deadline starts when the request is handed to the process, not when it was queued: a busy
+ * worker is not a stuck worker. Time spent waiting in the queue has its own optional limit
+ * (queueTimeoutMs) that fails only that request and never restarts the process, so a rush can no
+ * longer turn into a chain of restarts that fails every ticket in progress.
  */
 const { spawn } = require('node:child_process');
 const { roleCommand, killTree } = require('./env');
@@ -202,10 +207,25 @@ class WorkerProcess {
     this.idleTimer.unref();
   }
 
-  /** Rejects with WorkerError kinds: timeout | crashed | killed | start_timeout | fatal | spawn | failed. */
-  request(type, payload, timeoutMs) {
+  /**
+   * Rejects with WorkerError kinds:
+   *   timeout | crashed | killed | start_timeout | fatal | spawn | failed | queue_timeout
+   * timeoutMs counts from dispatch. opts.queueTimeoutMs: give up on this request alone (nothing is
+   * restarted) if it could not even start within that time.
+   */
+  request(type, payload, timeoutMs, opts) {
+    const queueTimeoutMs = Number(opts && opts.queueTimeoutMs) || 0;
     return new Promise((resolve, reject) => {
-      this.waiting.push({ type, payload, timeoutMs: timeoutMs || 15000, resolve, reject, queuedAt: Date.now() });
+      const job = { type, payload, timeoutMs: timeoutMs || 15000, resolve, reject, queuedAt: Date.now(), queueTimer: null };
+      if (queueTimeoutMs > 0) {
+        job.queueTimer = setTimeout(() => {
+          const i = this.waiting.indexOf(job);
+          if (i < 0) return;
+          this.waiting.splice(i, 1);
+          reject(new WorkerError('queue_timeout', `${this.label} was busy: ${type} waited ${Date.now() - job.queuedAt}ms without starting`));
+        }, queueTimeoutMs);
+      }
+      this.waiting.push(job);
       this.pump();
     });
   }
@@ -213,6 +233,7 @@ class WorkerProcess {
   pump() {
     while (this.inflight < this.maxConcurrent && this.waiting.length) {
       const job = this.waiting.shift();
+      clearTimeout(job.queueTimer);
       this.inflight += 1;
       this.dispatch(job);
     }
@@ -240,14 +261,13 @@ class WorkerProcess {
       return;
     }
     const id = ++this.seq;
-    const remaining = Math.max(1000, job.timeoutMs - (Date.now() - job.queuedAt));
     const timer = setTimeout(() => {
       if (!this.pending.has(id)) return;
       this.stats.timeouts += 1;
       this.settle(id, new WorkerError('timeout', `${this.label} did not finish ${job.type} in ${job.timeoutMs}ms`));
       // A worker that missed a deadline may be stuck inside native code: replace it.
       this.kill(`${job.type} timed out`);
-    }, remaining);
+    }, job.timeoutMs);
     this.pending.set(id, { resolve: job.resolve, reject: job.reject, timer, child });
     try {
       child.send({ t: 'req', id, type: job.type, payload: job.payload });
@@ -263,6 +283,7 @@ class WorkerProcess {
       pid: this.pid,
       inflight: this.inflight,
       queued: this.waiting.length,
+      maxConcurrent: this.maxConcurrent,
       starts: this.stats.starts,
       crashes: this.stats.crashes,
       timeouts: this.stats.timeouts,

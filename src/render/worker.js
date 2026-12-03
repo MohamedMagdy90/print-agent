@@ -22,6 +22,56 @@ let log = null;
 
 const MAX_CSS_HEIGHT = 30000; // ~8 m of receipt: anything longer is a broken document
 const TILE_DEVICE_PX = 8000; // stay well below Chromium's texture limit
+/**
+ * Dead asset hosts: when a logo/font host stops answering, every ticket would wait the full asset
+ * timeout for it (4 s each, 2 at a time) and a dinner rush backs up for minutes. The host whose
+ * requests were still pending is skipped for SKIP_HOST_MS: its images fail at once and tickets
+ * print without them - exactly what happens after a full wait, only without the wait. Then one
+ * ticket tries the host again. Uses Chrome's URL blocking, so the image cache keeps working.
+ */
+const SKIP_HOST_MS = 60000;
+const skippedHosts = new Map(); // origin -> until (epoch ms)
+
+function skipPatterns() {
+  const now = Date.now();
+  for (const [origin, until] of skippedHosts) if (until <= now) skippedHosts.delete(origin);
+  return Array.from(skippedHosts.keys()).sort().map((origin) => `${origin}/*`);
+}
+
+/** Apply the current skip list to a page (only when it changed). Never fails a ticket. */
+async function applySkips(page) {
+  const urls = skipPatterns();
+  const key = urls.join(' ');
+  if (page.__skipKey === key) return;
+  try {
+    if (!page.__cdp) {
+      page.__cdp = await page.createCDPSession();
+      await page.__cdp.send('Network.enable');
+    }
+    await page.__cdp.send('Network.setBlockedURLs', { urls });
+    page.__skipKey = key;
+  } catch (e) {
+    /* older engines: tickets simply wait for the asset timeout as before */
+  }
+}
+
+/** After an asset timeout: remember which hosts were still loading. */
+function skipPendingHosts(page) {
+  const origins = new Set();
+  for (const url of page.__pending.values()) {
+    try {
+      const u = new URL(url);
+      if (u.protocol === 'http:' || u.protocol === 'https:') origins.add(u.origin);
+    } catch (e) {
+      /* not a URL */
+    }
+  }
+  for (const origin of origins) {
+    if (!skippedHosts.has(origin)) log.warn(`${origin} did not answer in time; tickets print without its images/fonts for ${SKIP_HOST_MS / 1000} s`);
+    skippedHosts.set(origin, Date.now() + SKIP_HOST_MS);
+  }
+  return origins.size;
+}
 
 function launchArgs() {
   // Containers/CI without user namespaces only; Windows always keeps the sandbox.
@@ -55,6 +105,11 @@ async function newPage() {
   page.on('error', () => {
     page.__broken = true;
   });
+  // Requests still loading when a ticket's asset wait runs out = the hosts to skip.
+  page.__pending = new Map();
+  page.on('request', (r) => page.__pending.set(r, r.url()));
+  page.on('requestfinished', (r) => page.__pending.delete(r));
+  page.on('requestfailed', (r) => page.__pending.delete(r));
   page.on('pageerror', () => {});
   try {
     await page.emulateMediaType('print');
@@ -72,7 +127,7 @@ function acquirePage() {
 
 async function releasePage(page) {
   let next = page;
-  if (!page || page.__broken || page.isClosed()) {
+  if (!page || page.__broken || page.__tainted || page.isClosed()) {
     try {
       if (page && !page.isClosed()) await page.close();
     } catch (e) {
@@ -131,6 +186,24 @@ function decodeGray(pngBuffer, width) {
   return { height: png.height, gray: out };
 }
 
+/**
+ * Fast PNG encoding (lossless, same pixels, lighter compression): ~27% less time per ticket in
+ * screenshot + decode. Engines that do not support it fall back to the default once.
+ */
+let fastPng = true;
+async function screenshot(page, options) {
+  if (fastPng) {
+    try {
+      return await page.screenshot(Object.assign({ optimizeForSpeed: true }, options));
+    } catch (error) {
+      if (page.isClosed() || isTimeout(error)) throw error;
+      fastPng = false;
+      log.warn(`fast screenshot encoding unavailable (${error.message}); using the default`);
+    }
+  }
+  return page.screenshot(options);
+}
+
 function isTimeout(error) {
   return error && (error.name === 'TimeoutError' || /timeout/i.test(error.message || ''));
 }
@@ -140,11 +213,16 @@ async function renderOn(page, p) {
   let cssWidth = Math.max(80, Math.round(p.cssWidth));
 
   await page.setViewport({ width: cssWidth, height: 600, deviceScaleFactor: dots / cssWidth });
+  await applySkips(page);
+  page.__pending.clear();
   try {
     await page.setContent(prepareHtml(p.html, p.baseUrl), { waitUntil: 'load', timeout: p.assetTimeoutMs || 4000 });
   } catch (error) {
     if (!isTimeout(error)) throw error;
-    log.warn('ticket assets (logo/fonts) were slow; printing without waiting further');
+    if (!skipPendingHosts(page)) log.warn('ticket assets (logo/fonts) were slow; printing without waiting further');
+    // A page whose load never finished keeps waiting on it: every later ticket on this page
+    // would also take the full asset timeout, even tickets without images. Replace it after use.
+    page.__tainted = true;
   }
   await page
     .evaluate(() => (document.fonts && document.fonts.ready ? document.fonts.ready.then(() => true) : true))
@@ -166,11 +244,7 @@ async function renderOn(page, p) {
   let totalRows = 0;
   for (let y = 0; y < cssHeight; y += tile) {
     const h = Math.min(tile, cssHeight - y);
-    const png = await page.screenshot({
-      type: 'png',
-      clip: { x: 0, y, width: cssWidth, height: h },
-      captureBeyondViewport: true,
-    });
+    const png = await screenshot(page, { type: 'png', clip: { x: 0, y, width: cssWidth, height: h }, captureBeyondViewport: true });
     const part = decodeGray(Buffer.from(png), dots);
     chunks.push(part.gray);
     totalRows += part.height;
@@ -182,13 +256,30 @@ async function render(p) {
   if (!browser || !browser.connected) throw Object.assign(new Error('renderer not connected'), { kind: 'render_failed' });
   const page = await acquirePage();
   let result;
+  // Per-ticket deadline INSIDE the browser process: a ticket that is too slow loses only its own
+  // page (closed and replaced). The browser and the other tickets rendering beside it carry on.
+  // The agent's process-level deadline is longer and only fires if this process stops answering.
+  const limitMs = Math.max(2000, Number(p.renderTimeoutMs) || 0);
+  let timer = null;
+  const work = renderOn(page, p);
+  work.catch(() => {}); // a late failure after the deadline is expected (its page was closed)
   try {
-    result = await renderOn(page, p);
+    result = p.renderTimeoutMs
+      ? await Promise.race([
+          work,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(Object.assign(new Error(`ticket did not render within ${limitMs} ms`), { kind: 'render_timeout' })), limitMs);
+          }),
+        ])
+      : await work;
   } catch (error) {
+    clearTimeout(timer);
     page.__broken = true;
-    await releasePage(page);
+    await releasePage(page).catch(() => {});
+    if (error.kind === 'render_timeout') throw error;
     throw Object.assign(new Error(`render failed: ${error.message}`), { kind: 'render_failed' });
   }
+  clearTimeout(timer);
   await releasePage(page);
   if (p.output === 'escpos') return encodeRaster(result.gray, result.width, result.height, p.escpos || {});
   return result;

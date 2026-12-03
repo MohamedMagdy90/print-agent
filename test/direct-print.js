@@ -137,6 +137,7 @@ test('result acknowledgement retries after server failure without a second print
   const { client } = setup(t, { retryMs: 10, submit: async () => { prints++; return { ok: true }; }, request: async (url) => {
     if (url.endsWith('/pair')) return json(credentials);
     if (url.includes('/result')) { acks++; return acks === 1 ? json({}, 503) : json({ ok: true }); }
+    if (url.endsWith('/inventory')) return json({ ok: true });
     polls++; return json({ job: polls === 1 ? ticket : null });
   } });
   await client.pair('12345678', SERVER);
@@ -167,7 +168,7 @@ test('independent printers continue while another ticket is slow; concurrency st
   const { client } = setup(t, { submit: async (p) => { if (p.inv_no === 'slow') await slow; else fast = true; return { ok: true }; }, request: async (url) => url.endsWith('/pair') ? json(credentials) : url.includes('/result') ? json({ ok: true }) : json({ job: queue.shift() || null }) });
   queue[0].payload.inv_no = 'slow';
   await client.pair('12345678', SERVER); await until(() => fast);
-  assert(client.inflight.size <= 4); release();
+  assert(client.inflight.size <= 32); release();
 });
 
 test('server expiration is enforced again at the front of the printer queue', async () => {
@@ -177,16 +178,138 @@ test('server expiration is enforced again at the front of the printer queue', as
   assert.equal(result.reason, 'expired'); assert.equal(executed, 0);
 });
 
-test('four-job concurrency cap is enforced even with a backlog', async (t) => {
+test('32-job concurrency cap is enforced even with a backlog (older one-job server)', async (t) => {
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
-  const queue = Array.from({ length: 8 }, (_, i) => job(`ticket_burst_${i}`));
+  const queue = Array.from({ length: 40 }, (_, i) => job(`ticket_burst_${i}`));
   let started = 0;
   const { client } = setup(t, { submit: async () => { started++; await gate; return { ok: true }; }, request: async (url) => url.endsWith('/pair') ? json(credentials) : url.includes('/result') ? json({ ok: true }) : json({ job: queue.shift() || null }) });
   try {
-    await client.pair('12345678', SERVER); await until(() => started === 4);
-    await sleep(50); assert.equal(started, 4); assert.equal(client.inflight.size, 4);
+    await client.pair('12345678', SERVER); await until(() => started === 32);
+    await sleep(50); assert.equal(started, 32); assert.equal(client.inflight.size, 32);
   } finally { release(); }
+});
+
+test('batch fetch: a rush of tickets arrives in a few polls, never more than asked for', async (t) => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const queue = Array.from({ length: 50 }, (_, i) => job(`ticket_batch_${String(i).padStart(2, '0')}`));
+  let polls = 0;
+  let started = 0;
+  const asked = [];
+  const { client } = setup(t, { submit: async () => { started++; await gate; return { ok: true }; }, request: async (url) => {
+    if (url.endsWith('/pair')) return json(credentials);
+    if (url.endsWith('/inventory')) return json({ ok: true });
+    if (url.includes('/result')) return json({ ok: true });
+    polls++;
+    const max = Number(new URL(url).searchParams.get('max'));
+    asked.push(max);
+    const jobs = queue.splice(0, max);
+    return json({ job: jobs[0] || null, jobs });
+  } });
+  try {
+    await client.pair('12345678', SERVER);
+    await until(() => started === 32);
+    await sleep(50);
+    assert.equal(started, 32, 'stops at the in-flight cap');
+    assert(polls <= 5, `took ${polls} polls`);
+    assert(asked.every((m) => m >= 1 && m <= 10), `asked ${asked}`);
+  } finally { release(); }
+  await until(() => started === 50);
+});
+
+test('printer list goes to POST /inventory in full (no 50 limit) and only again when it changes', async (t) => {
+  let list = Array.from({ length: 120 }, (_, i) => ({ printerName: `Station ${i}` }));
+  const posts = [];
+  const nexts = [];
+  const { client } = setup(t, { printers: async () => list, request: async (url, options) => {
+    if (url.endsWith('/pair')) return json(credentials);
+    if (url.endsWith('/inventory')) { posts.push(JSON.parse(options.body).printers); return json({ ok: true }); }
+    nexts.push(url);
+    await sleep(20);
+    return json({ job: null });
+  } });
+  await client.pair('12345678', SERVER);
+  await until(() => nexts.length >= 3);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].length, 120);
+  assert(nexts.every((u) => !u.includes('printers=')), 'list not repeated on every poll');
+  list = list.concat([{ printerName: 'New Bar' }]);
+  client.inventory.at = 0; // pretend 30 s passed
+  await until(() => posts.length === 2);
+  assert.equal(posts[1].length, 121);
+});
+
+test('older server without /inventory gets the list on each poll (first 50)', async (t) => {
+  const list = Array.from({ length: 70 }, (_, i) => ({ printerName: `P${i}` }));
+  const nexts = [];
+  const { client } = setup(t, { printers: async () => list, request: async (url) => {
+    if (url.endsWith('/pair')) return json(credentials);
+    if (url.endsWith('/inventory')) return new Response('Not found', { status: 404 });
+    nexts.push(url);
+    await sleep(20);
+    return json({ job: null });
+  } });
+  await client.pair('12345678', SERVER);
+  await until(() => nexts.length >= 2);
+  const sent = JSON.parse(new URL(nexts[1]).searchParams.get('printers'));
+  assert.equal(sent.length, 50);
+  assert.equal(client.info().state, 'online');
+});
+
+test('a failing printer-list upload never stops ticket polling', async (t) => {
+  const nexts = [];
+  const { client } = setup(t, { request: async (url) => {
+    if (url.endsWith('/pair')) return json(credentials);
+    if (url.endsWith('/inventory')) return json({ ok: false }, 503);
+    nexts.push(url);
+    await sleep(20);
+    return json({ job: null });
+  } });
+  await client.pair('12345678', SERVER);
+  await until(() => nexts.length >= 2);
+  assert.equal(client.info().state, 'online');
+});
+
+test('renewed device key is saved before use; the old key is never used again after that', async (t) => {
+  const renewed = 'renewed_device_token_abcdefghijklmnopqrstuvwxyz';
+  const auth = [];
+  let polls = 0;
+  const { client, dir } = setup(t, { request: async (url, options) => {
+    if (url.endsWith('/pair')) return json(credentials);
+    if (url.endsWith('/inventory')) return json({ ok: true });
+    auth.push(options.headers.Authorization);
+    polls++;
+    await sleep(10);
+    return json(polls === 2 ? { job: null, renew_token: renewed } : polls === 3 ? { job: null, renew_token: 'bad token!' } : { job: null });
+  } });
+  await client.pair('12345678', SERVER);
+  await until(() => polls >= 5);
+  assert.equal(auth[0], `Bearer ${credentials.device_token}`);
+  assert.equal(auth[1], `Bearer ${credentials.device_token}`);
+  assert(auth.slice(2).every((a) => a === `Bearer ${renewed}`), 'switched after renewal; invalid key ignored');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'direct-print-device.json'), 'utf8')).device_token, renewed);
+  assert(client.info().keyRenewedAt > 0);
+  assert.equal(JSON.stringify(client.info()).includes(renewed), false);
+});
+
+test('renewed key that cannot be saved is not used (old key keeps working)', async (t) => {
+  const renewed = 'renewed_device_token_abcdefghijklmnopqrstuvwxyz';
+  const auth = [];
+  let polls = 0;
+  const { client, dir } = setup(t, { request: async (url, options) => {
+    if (url.endsWith('/pair')) return json(credentials);
+    if (url.endsWith('/inventory')) return json({ ok: true });
+    auth.push(options.headers.Authorization);
+    polls++;
+    if (polls === 1) fs.mkdirSync(path.join(dir, 'direct-print-device.json.tmp')); // next save fails
+    await sleep(10);
+    return json(polls === 1 ? { job: null, renew_token: renewed } : { job: null });
+  } });
+  await client.pair('12345678', SERVER);
+  await until(() => polls >= 3);
+  assert(auth.every((a) => a === `Bearer ${credentials.device_token}`));
+  assert.equal(client.info().state, 'online');
 });
 
 test('saved pairing resumes after restart without a cashier session', async (t) => {

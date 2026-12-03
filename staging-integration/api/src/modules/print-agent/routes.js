@@ -35,15 +35,31 @@ const ALLOWED_DBS = process.env.DIRECT_PRINT_ALLOWED_DATABASES
   ? new Set(process.env.DIRECT_PRINT_ALLOWED_DATABASES.split(",").map((s) => s.trim()).filter(Boolean))
   : null;
 const LEGACY_TOKENS = process.env.DIRECT_PRINT_ACCEPT_LEGACY_TOKENS === "true";
+// "Download Print Agent" in Print Settings. Default: GitHub's latest stable release (pre-releases
+// are skipped), so the button never goes stale. Set DIRECT_PRINT_DOWNLOAD_URL only to pin a test build.
+const LATEST_DOWNLOAD = "https://github.com/MohamedMagdy90/print-agent/releases/latest/download/SoftwariPrintAgentSetup.zip";
 const DOWNLOAD_URL = (() => {
+  if (!process.env.DIRECT_PRINT_DOWNLOAD_URL) return LATEST_DOWNLOAD;
   try {
     const url = new URL(process.env.DIRECT_PRINT_DOWNLOAD_URL);
-    return url.protocol === "https:" && !url.username && !url.password ? url.href : null;
+    return url.protocol === "https:" && !url.username && !url.password ? url.href : LATEST_DOWNLOAD;
   } catch (e) {
-    return null;
+    return LATEST_DOWNLOAD;
   }
 })();
 const TTL = 120000;
+// Capacity: tickets still waiting/printing per till (a full dinner rush on 50 printers is far
+// below this), finished history kept for status/follow-up, printers per paired PC.
+const MAX_PENDING = 500;
+const MAX_HISTORY = 1000;
+const MAX_PRINTERS = 500;
+const MAX_BATCH_TICKETS = 100;
+const MAX_LEASE = 10;
+// Device keys are valid 90 days. From day 45 every poll offers a fresh key; the current key keeps
+// working until the agent uses the new one, then for GRACE_MS more (requests already on the way).
+const RENEW_AFTER_S = 45 * 86400;
+const GRACE_MS = 10 * 60 * 1000;
+const ONLINE_MS = 45000;
 const DEVICE = /^[a-zA-Z0-9_-]{8,128}$/;
 const RESULTS = new Set(["printed", "failed", "uncertain", "expired"]);
 const digest = (v) => crypto.createHash("sha256").update(String(v)).digest("hex");
@@ -81,9 +97,25 @@ function scopeOf(db, till) {
 }
 function cleanPrinters(list) {
   return Array.isArray(list)
-    ? list.slice(0, 200).map((p) => String(typeof p === "string" ? p : p.printerName || "").trim().slice(0, 255)).filter(Boolean)
+    ? list.slice(0, MAX_PRINTERS).map((p) => String(typeof p === "string" ? p : p?.printerName || "").trim().slice(0, 255)).filter(Boolean)
     : [];
 }
+/** Read-modify-write on the CURRENT device record (all sync, so nothing interleaves). */
+function updateDevice(id, change) {
+  const current = read("device", id);
+  if (!current) return null;
+  change(current);
+  write("device", id, current);
+  return current;
+}
+function issueToken(device_id) {
+  return jwt.sign(
+    { purpose: "print-agent", device: device_id, nonce: crypto.randomBytes(32).toString("base64url") },
+    CONFIG.JWT_SECRET,
+    { expiresIn: "90d", issuer: "softwari-print", audience: SERVER_ORIGIN }
+  );
+}
+const isOnline = (device) => Boolean(device && device.last_seen && Date.now() - device.last_seen < ONLINE_MS);
 async function scopeFor(req) {
   const u = req.user || {};
   const till = Number(u.posLicense);
@@ -133,6 +165,12 @@ function queue(key) {
       delete j.payload;
     }
   }
+  // Finished tickets are history only: keep the newest MAX_HISTORY, never drop a pending one.
+  const finished = data.jobs.reduce((n, j) => n + (j.result ? 1 : 0), 0);
+  if (finished > MAX_HISTORY) {
+    let drop = finished - MAX_HISTORY;
+    data.jobs = data.jobs.filter((j) => !(j.result && drop-- > 0));
+  }
   return data;
 }
 function deviceOfScope(key) {
@@ -146,7 +184,7 @@ function summary(key) {
   const q = queue(key);
   return {
     paired: Boolean(device),
-    online: Boolean(device && device.last_seen && Date.now() - device.last_seen < 45000),
+    online: isOnline(device),
     device_id: device?.device_id || null,
     label: device?.label || null,
     room: device?.room || null,
@@ -227,12 +265,7 @@ router.post("/pair", rateLimit({
     write("device", old.device_id, old);
   }
   const device_id = opaque();
-  const secret = crypto.randomBytes(32).toString("base64url");
-  const token = jwt.sign(
-    { purpose: "print-agent", device: device_id, nonce: secret },
-    CONFIG.JWT_SECRET,
-    { expiresIn: "90d", issuer: "softwari-print", audience: SERVER_ORIGIN }
-  );
+  const token = issueToken(device_id);
   const device = {
     device_id,
     token_hash: digest(token),
@@ -269,7 +302,7 @@ router.post("/jobs", ...auth, endpoint(async (req, res) => {
   if (!device || b.device_id !== device.device_id) {
     throw fail(409, "Print station changed. Check Print Settings before reprinting.");
   }
-  if (typeof b.request_id !== "string" || !DEVICE.test(b.request_id) || !Array.isArray(b.tickets) || !b.tickets.length || b.tickets.length > 30) {
+  if (typeof b.request_id !== "string" || !DEVICE.test(b.request_id) || !Array.isArray(b.tickets) || !b.tickets.length || b.tickets.length > MAX_BATCH_TICKETS) {
     throw fail(400, "Invalid ticket batch.");
   }
   const now = Date.now();
@@ -290,8 +323,14 @@ router.post("/jobs", ...auth, endpoint(async (req, res) => {
   });
   const q = queue(scope.key);
   const accepted = [];
-  if (q.jobs.length >= 1000 || q.jobs.reduce((n, j) => n + (j.payload ? Buffer.byteLength(j.payload.data) : 0), 0) + tickets.reduce((n, p) => n + Buffer.byteLength(p.data), 0) > 16 * 1024 * 1024) {
-    throw fail(429, "Print storage is full. Check job history before printing again.");
+  // Only tickets still waiting count: finished history never blocks printing. Reaching this
+  // means the print PC has not taken tickets for a while (it is off or disconnected).
+  const pending = q.jobs.filter((j) => !j.result);
+  if (
+    pending.length + tickets.length > MAX_PENDING ||
+    pending.reduce((n, j) => n + (j.payload ? Buffer.byteLength(j.payload.data) : 0), 0) + tickets.reduce((n, p) => n + Buffer.byteLength(p.data), 0) > 16 * 1024 * 1024
+  ) {
+    throw fail(429, "The print station PC is not taking tickets. Check that it is on and connected before printing again.");
   }
   for (let i = 0; i < tickets.length; i++) {
     const id = digest(`${scope.key}:${b.request_id}:${i}`);
@@ -320,7 +359,30 @@ router.post("/jobs", ...auth, endpoint(async (req, res) => {
     accepted.push(id);
   }
   write("queue", scope.key, q);
-  res.status(202).json({ ok: true, queued: true, jobs: accepted });
+  // online=false: the PC has not checked in for 45 s; the phone warns that these tickets print only
+  // if it reconnects before they expire (2 minutes).
+  res.status(202).json({ ok: true, queued: true, jobs: accepted, online: isOnline(device), expires_in: TTL });
+}));
+
+// Final state of tickets this till sent (the phone follows up on its own tickets).
+router.post("/jobs/results", ...auth, endpoint(async (req, res) => {
+  const scope = await scopeFor(req);
+  const ids = req.body?.ids;
+  if (!Array.isArray(ids) || !ids.length || ids.length > 200 || !ids.every((id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id))) {
+    throw fail(400, "Invalid ticket list.");
+  }
+  const wanted = new Set(ids);
+  const device = deviceOfScope(scope.key);
+  const jobs = queue(scope.key)
+    .jobs.filter((j) => wanted.has(j.id))
+    .map((j) => ({
+      id: j.id,
+      name: j.name,
+      printer: j.printer,
+      status: j.result?.status || (j.leased_at ? "printing" : "queued"),
+      reason: j.result?.reason || null
+    }));
+  res.json({ ok: true, online: isOnline(device), jobs });
 }));
 
 function authenticateDevice(req, res, next) {
@@ -336,9 +398,28 @@ function authenticateDevice(req, res, next) {
     if (!["print-agent", ...(LEGACY_TOKENS ? ["staging-print-agent"] : [])].includes(claims.purpose) || !DEVICE.test(claims.device || "")) {
       throw new Error("bad device");
     }
-    const device = read("device", claims.device);
+    let device = read("device", claims.device);
     const selected = device && deviceOfScope(device.key);
-    if (!device || device.revoked || !selected || selected.device_id !== device.device_id || digest(token) !== device.token_hash) {
+    if (!device || device.revoked || !selected || selected.device_id !== device.device_id) {
+      throw new Error("revoked");
+    }
+    const hash = digest(token);
+    const now = Date.now();
+    if (hash === device.token_hash) {
+      req.renewDue = !device.pending_hash || now - (device.pending_at || 0) > GRACE_MS
+        ? now / 1000 - (Number(claims.iat) || 0) > RENEW_AFTER_S
+        : false;
+    } else if (device.pending_hash && hash === device.pending_hash) {
+      // First use of the renewed key: it becomes the key; the old one keeps working briefly.
+      device = updateDevice(device.device_id, (d) => {
+        d.previous_hash = d.token_hash;
+        d.previous_until = now + GRACE_MS;
+        d.token_hash = d.pending_hash;
+        d.renewed_at = now;
+        delete d.pending_hash;
+        delete d.pending_at;
+      });
+    } else if (!(device.previous_hash && hash === device.previous_hash && now < (device.previous_until || 0))) {
       throw new Error("revoked");
     }
     req.printDevice = device;
@@ -348,17 +429,40 @@ function authenticateDevice(req, res, next) {
   }
 }
 
+// Printer list of the paired PC (sent when it changes and every 10 minutes; up to 500 printers).
+router.post("/inventory", authenticateDevice, endpoint(async (req, res) => {
+  const list = req.body?.printers;
+  if (!Array.isArray(list) || list.length > MAX_PRINTERS) throw fail(400, "Invalid printer inventory.");
+  updateDevice(req.printDevice.device_id, (d) => {
+    d.printers = cleanPrinters(list);
+    d.last_seen = Date.now();
+  });
+  res.json({ ok: true, printers: Math.min(list.length, MAX_PRINTERS) });
+}));
+
 router.get("/jobs/next", authenticateDevice, endpoint(async (req, res) => {
   const device = req.printDevice;
+  let printers = null;
   if (typeof req.query.printers === "string") {
     try {
-      device.printers = cleanPrinters(JSON.parse(req.query.printers));
+      printers = cleanPrinters(JSON.parse(req.query.printers));
     } catch (e) {
       throw fail(400, "Invalid printer inventory.");
     }
   }
-  device.last_seen = Date.now();
-  write("device", device.device_id, device);
+  // Older agents omit max and read only `job`; newer ones take up to MAX_LEASE per answer.
+  const max = req.query.max === undefined ? 1 : Math.min(MAX_LEASE, Math.max(1, Number.parseInt(req.query.max, 10) || 1));
+  let renew_token;
+  if (req.renewDue) renew_token = issueToken(device.device_id);
+  updateDevice(device.device_id, (d) => {
+    d.last_seen = Date.now();
+    if (printers) d.printers = printers;
+    if (renew_token) {
+      d.pending_hash = digest(renew_token);
+      d.pending_at = Date.now();
+    }
+  });
+  const extra = renew_token ? { renew_token } : {};
   const end = Date.now() + Math.min(20, Math.max(0, Number(req.query.wait) || 0)) * 1000;
   do {
     const current = read("device", device.device_id);
@@ -367,16 +471,23 @@ router.get("/jobs/next", authenticateDevice, endpoint(async (req, res) => {
     }
     const q = queue(device.key);
     const now = Date.now();
-    const job = q.jobs.find((j) => j.device_id === device.device_id && !j.result && (!j.leased_at || now - j.leased_at >= 30000));
-    if (job) {
-      job.leased_at = now;
-      write("queue", device.key, q);
-      return res.json({ job: { id: job.id, created_at: job.created_at, expires_at: job.expires_at, payload: job.payload } });
+    const leased = [];
+    for (const j of q.jobs) {
+      if (leased.length >= max) break;
+      if (j.device_id === device.device_id && !j.result && (!j.leased_at || now - j.leased_at >= 30000)) {
+        j.leased_at = now;
+        leased.push({ id: j.id, created_at: j.created_at, expires_at: j.expires_at, payload: j.payload });
+      }
     }
-    if (now >= end || res.destroyed) break;
+    if (leased.length) {
+      write("queue", device.key, q);
+      return res.json(req.query.max === undefined ? { job: leased[0], ...extra } : { job: leased[0], jobs: leased, ...extra });
+    }
+    // A fresh key is answered at once, so it is never lost in a long poll the agent gave up on.
+    if (renew_token || now >= end || res.destroyed) break;
     await new Promise((r) => setTimeout(r, 500));
   } while (!res.destroyed);
-  if (!res.destroyed) res.json({ job: null });
+  if (!res.destroyed) res.json(req.query.max === undefined ? { job: null, ...extra } : { job: null, jobs: [], ...extra });
 }));
 
 router.post("/jobs/:id/result", authenticateDevice, endpoint(async (req, res) => {

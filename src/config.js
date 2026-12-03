@@ -33,7 +33,9 @@ const DEFAULTS = {
   /** Optional explicit renderer (msedge.exe / chrome.exe). Empty = auto-detect. */
   browserPath: '',
   render: {
+    /** Tickets rendered at once (1-4). 2 measured best with 50 printers; more pages compete. */
     pages: 2,
+    /** Longest one ticket may take to render; only that ticket fails, the renderer keeps running. */
     timeoutMs: 15000,
     assetTimeoutMs: 4000,
     recycleAfterJobs: 400,

@@ -191,6 +191,13 @@ export default function DirectPrintCard() {
         )}
       </div>
 
+      {downloadUrl && (
+        <p className="mt-2 text-xs text-gray-500">
+          After downloading: extract the zip and run SoftwariPrintAgentSetup.exe. If Windows shows
+          "Windows protected your PC", click More info, then Run anyway. The agent then updates itself.
+        </p>
+      )}
+
       {activeCode && (
         <div className="mt-4 rounded-xl border border-gray-200 bg-gray-50 p-4">
           <p className="text-xs text-gray-500">Single-use code · expires in five minutes</p>
