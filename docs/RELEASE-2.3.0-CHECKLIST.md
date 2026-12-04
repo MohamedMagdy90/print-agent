@@ -51,17 +51,49 @@ POS (`src/helpers/DirectPrinting.jsx`)
   - the PowerShell window stays open, and no temp files are left
 - [x] Release workflow: publishes `install.ps1`, puts the install command in the release notes, and adds a reminder to the build summary to submit the installer to Microsoft.
 
+## 2b. Verified on Windows (automated, GitHub Windows machines)
+
+`.github/workflows/windows-e2e.yml` runs `test/windows-e2e.js` on fresh Windows Server 2022 (Windows 10 base) and 2025 (Windows 11 base) with real Edge, Task Scheduler and the Windows print spooler, on every push. Run 47401718985 (commit 72648a0): **128/128 checks on both**. Source tests with Edge (direct-print, renderer-launch, smoke, 50-printer load test) also pass on both.
+
+| Stage | Result (2022 / 2025) |
+|---|---|
+| Technician install command (`install.ps1`, Windows PowerShell 5.1) installs the live 2.2.3 | pass, 13 s / 15 s |
+| 20 Windows spooler printers + 30 network printers + Microsoft Print to PDF | all detected in the right mode; spooler tickets arrive byte-intact (576 dots, cut) |
+| Automatic update 2.2.3 -> 2.3.0 via the SYSTEM task, POS tickets sent during it | 12 s, agent down at most 1 s, 0 accepted tickets lost, settings kept |
+| Rush: 240 tickets in 20 s over 50 printers | all printed, p90 267 ms / 339 ms |
+| Memory at rush peak (agent + renderer + Edge + spool workers, 20 driver printers busy) | 1.6 GB / 1.7 GB, about 35 processes |
+| Dead logo host / unplugged network printer | prints without logo in 5 s / 503 in under 100 ms, others keep printing |
+| Kill agent, kill Edge, kill spool workers, stop the spooler, corrupt settings file | recovers on its own; spooler stopped gives a 500 in 0.2 s, never a hang |
+| Broken 2.3.1 update | rolled back to 2.3.0 in about 100 s, failed copy removed, 2.3.1 skipped from then on |
+| Damaged install (library deleted) | keeps printing from the fallback copy, updater repairs it |
+| Reinstall over a running agent | settings kept; a killed supervisor comes back by itself in 26–60 s |
+| Silent uninstall | program folder, tasks, Apps entry, shortcuts, processes and port 2182 all gone; ProgramData kept |
+| Install over an old print agent on port 2182 | old agent stopped, its autostart removed and backed up |
+
+Bugs these tests found and fixed in 2.3.0:
+- Edge (new headless mode) only paints the front tab, so the second render page hung until timeout. Under rush, p90 was 99 s. Each render page now gets its own window.
+- Uninstall left the whole program folder behind (cmd.exe got a mangled `rmdir` path).
+- A supervisor killed before the next sign-in stayed down. The auto-start task now also re-checks every minute from install time (applies to new installs and reinstalls).
+- A rolled-back failed version stayed on disk and could later be picked as the fallback copy; repair could retry a known-bad version.
+- Apps & features kept showing the original install version after automatic updates.
+- `install.ps1` failed with "Get-FileHash is not recognized" when PowerShell's module path was polluted (for example, started from PowerShell 7). The checksum now uses .NET directly.
+- Leftover Edge profiles in TEMP after renderer restarts are now swept on Windows.
+
+Releases are gated: `release.yml` only publishes after this workflow passes. Pushing a `soak/...` branch runs the same suite plus a 2-hour soak.
+
+Not covered by these machines (still needs section 3): real USB/driver receipt printers, paper output, cash drawer, low-end CPU speed, real reboots and power cuts, SmartScreen/UAC/antivirus on consumer Windows 10/11.
+
 ## 3. Blocking: must pass on real Windows before tagging v2.3.0
 
-All numbers above come from a fast Linux test machine. Real POS PCs are slower and use Edge.
+Section 2 numbers come from a fast Linux machine and section 2b from GitHub's Windows servers. Real POS PCs are slower.
 
 - [ ] **Hardware print test** on a typical customer PC (Windows 10/11, Edge): one USB/driver receipt printer and one network ESC/POS printer. Check an Arabic ticket with logo, the cut, the cash drawer, and pulling the network cable mid-rush.
 - [ ] **Load test on a low-end POS PC** (Celeron/i3, 8 GB):
   `set SPA_BROWSER=C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe` then `node test\load-test.js all`.
   Pass: 4/4 phases, rush p90 under 2 s. If the rush fails, retry with `LOAD_ORDERS=30` (a realistic peak) and record both results.
-- [ ] **Many Windows driver printers**: every printer in use runs its own small worker process, which stops after 30 idle minutes. Check memory with 10–20 driver printers busy at the same time.
-- [ ] **Update path**: install 2.2.3 on a test PC and point it at the 2.3.0 manifest (`--manifest-url`). Confirm it switches on its own, the status page shows 2.3.0, and printing works. PCs on 2.3.0-rc.x never update automatically and need a one-time manual install.
-- [ ] **Technician install command** on Windows 10 (Windows PowerShell 5.1) and Windows 11. Paste the command from section 9 into Win+R, click Yes, and confirm:
+- [x] **Many Windows driver printers**: every printer in use runs its own small worker process, which stops after 30 idle minutes. Covered by 2b: 20 spooler printers busy in the rush, 1.6–1.7 GB for the whole tree. Recheck memory on the low-end PC.
+- [x] **Update path**: covered by 2b (real 2.2.3 release -> 2.3.0 through the SYSTEM task, signed manifest, printing and settings kept). PCs on 2.3.0-rc.x never update automatically and need a one-time manual install.
+- [ ] **Technician install command** on Windows 10 (Windows PowerShell 5.1) and Windows 11. The script itself passes in 2b; what's left is the consumer-Windows part (SmartScreen, the UAC prompt). Paste the command from section 9 into Win+R, click Yes, and confirm:
   - no "Windows protected your PC" screen
   - the installer window runs
   - the PowerShell window ends with "Installed: Softwari Print Agent x.y.z is running"

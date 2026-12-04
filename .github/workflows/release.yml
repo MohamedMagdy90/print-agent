@@ -18,7 +18,15 @@ permissions:
   contents: write
 
 jobs:
+  # Nothing is published unless the full Windows test passes first on fresh Windows Server 2022 and
+  # 2025 machines: technician install, printers, automatic update from the current release, rush
+  # hour, failures, broken-update rollback, repair, reinstall, uninstall (windows-e2e.yml, ~35 min).
+  # If a GitHub machine had a hiccup, open the run and use "Re-run failed jobs".
+  windows-tests:
+    uses: ./.github/workflows/windows-e2e.yml
+
   release:
+    needs: windows-tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
