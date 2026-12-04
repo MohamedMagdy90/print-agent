@@ -1,0 +1,148 @@
+# Windows tests on fresh GitHub Windows machines (free for this public repo).
+#
+#   build         builds the installer exactly like a release (plus a deliberately broken one) and
+#                 downloads the latest published release (what customers run today)
+#   e2e           full lifecycle on Windows Server 2022 (Windows 10 base) and 2025 (Windows 11 base):
+#                 technician install, Windows + network printers, automatic update, daily operation,
+#                 failures, broken update rollback, repair, reinstall, uninstall (test/windows-e2e.js)
+#   source-tests  the existing test files with Edge on Windows
+#
+# Runs on every push and pull request, and by hand (Actions > Windows tests > Run workflow) with an
+# optional soak test of up to 4 hours.
+name: Windows tests
+on:
+  push:
+    branches: [main, 'staging/**']
+    paths-ignore: ['docs/**', '**/*.md']
+  pull_request:
+    paths-ignore: ['docs/**', '**/*.md']
+  workflow_dispatch:
+    inputs:
+      soak_minutes:
+        description: 'Soak test minutes after the lifecycle checks (0 = none, max 240)'
+        default: '0'
+  workflow_call:
+    inputs:
+      soak_minutes:
+        type: string
+        default: '0'
+permissions:
+  contents: read
+concurrency:
+  group: windows-tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      old: ${{ steps.versions.outputs.old }}
+      new: ${{ steps.versions.outputs.new }}
+      broken: ${{ steps.versions.outputs.broken }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.14.0'
+      - name: Versions (old = latest release, new = this commit, broken = newer and crashing)
+        id: versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OLD="$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName -q .tagName)"
+          OLD="${OLD#v}"
+          PKG="$(node -p "require('./package.json').version")"
+          read -r NEW BROKEN < <(node -e '
+            const [old, pkg] = process.argv.slice(1);
+            const n = (v) => v.split("-")[0].split(".").map(Number);
+            const cmp = (a, b) => { for (let i = 0; i < 3; i++) if (n(a)[i] !== n(b)[i]) return n(a)[i] - n(b)[i]; return 0; };
+            const bump = (v) => { const p = n(v); return `${p[0]}.${p[1]}.${p[2] + 1}`; };
+            const stable = pkg.split("-")[0];
+            // The update test needs new > old: after a release this commit may equal the latest.
+            const neu = cmp(stable, old) > 0 ? stable : bump(old);
+            console.log(neu, bump(neu));
+          ' "$OLD" "$PKG")
+          echo "old=$OLD new=$NEW broken=$BROKEN (package.json $PKG)"
+          { echo "old=$OLD"; echo "new=$NEW"; echo "broken=$BROKEN"; } >> "$GITHUB_OUTPUT"
+      - name: Download the latest release (installed first, then updated)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "v${{ steps.versions.outputs.old }}" --repo "${GITHUB_REPOSITORY}" --pattern SoftwariPrintAgentSetup.exe --dir dist/old
+      - name: Build the installer under test (same command as the release)
+        run: node build/build-win.js --target=win-x64 --out=dist/new --version=${{ steps.versions.outputs.new }}
+      - name: Build a broken update (its agent crashes at start)
+        run: |
+          B="${RUNNER_TEMP}/broken"
+          mkdir -p "$B"
+          cp -r src package.json "$B/"
+          sed -i "s/^switch (role) {/if (role === 'agent') throw new Error('deliberately broken build (rollback test)');\nswitch (role) {/" "$B/src/main.js"
+          grep -q "deliberately broken build" "$B/src/main.js"
+          node build/build-win.js --target=win-x64 --src="$B" --out=dist/broken --version=${{ steps.versions.outputs.broken }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers
+          path: |
+            dist/old/SoftwariPrintAgentSetup.exe
+            dist/new/SoftwariPrintAgentSetup.exe
+            dist/new/SoftwariPrintAgentSetup.zip
+            dist/broken/SoftwariPrintAgentSetup.exe
+          retention-days: 5
+
+  e2e:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.14.0'
+      - uses: oven-sh/setup-bun@v2
+      - name: Install test dependencies
+        run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: installers
+          path: dist
+      - name: Lifecycle test (old ${{ needs.build.outputs.old }} -> new ${{ needs.build.outputs.new }}, broken ${{ needs.build.outputs.broken }})
+        env:
+          E2E_SOAK_MINUTES: ${{ inputs.soak_minutes || '0' }}
+          E2E_REPORT: ${{ runner.temp }}/e2e/results.json
+          E2E_LOGS: ${{ runner.temp }}/e2e/agent-logs
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/e2e" | Out-Null
+          node test/windows-e2e.js --old=dist/old/SoftwariPrintAgentSetup.exe --new=dist/new/SoftwariPrintAgentSetup.exe --broken=dist/broken/SoftwariPrintAgentSetup.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-${{ matrix.os }}
+          path: ${{ runner.temp }}/e2e
+          retention-days: 14
+
+  source-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      SPA_BROWSER: C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.14.0'
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - name: Direct printing
+        run: node --test test/direct-print.js
+      - name: Renderer start-up with Edge
+        run: node --test test/renderer-launch.js
+      - name: Smoke test with Edge
+        run: node test/smoke.js
+      - name: 50-printer rush test with Edge
+        run: node test/load-test.js all
