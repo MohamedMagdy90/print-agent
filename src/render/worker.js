@@ -99,8 +99,28 @@ function launchArgs() {
   ];
 }
 
+/**
+ * Each render page gets its own window. Edge/Chrome's headless mode (Windows) only paints the
+ * active tab of a window: a screenshot of a second tab in the same window can wait for a frame
+ * that never comes ("Page.captureScreenshot timed out"). Measured on Windows Server 2022/2025 with
+ * Edge 158: with tabs, 1 in ~12 rush tickets hung until its deadline and tickets queued for up to
+ * 100 s. Engines that cannot open a window get a tab, as before.
+ */
+let ownWindows = true;
+async function openPage() {
+  if (ownWindows) {
+    try {
+      return await browser.newPage({ type: 'window' });
+    } catch (error) {
+      ownWindows = false;
+      log.warn(`render pages share one window (${error.message})`);
+    }
+  }
+  return browser.newPage();
+}
+
 async function newPage() {
-  const page = await browser.newPage();
+  const page = await openPage();
   page.setDefaultTimeout(15000);
   page.on('error', () => {
     page.__broken = true;

@@ -211,6 +211,42 @@ function cleanup(dir, keep) {
   appdirs.cleanup(dir, keep);
 }
 
+/**
+ * Remove complete copies of versions that failed and were rolled back. Otherwise a later damaged
+ * install (antivirus, cleanup tool) would start from the newest complete copy: the broken one.
+ */
+function removeFailedCopies(dir, state) {
+  const cur = currentDirName(dir);
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch (e) {
+    return;
+  }
+  for (const name of names) {
+    if (name === cur || !appdirs.APP_DIR_RE.test(name)) continue;
+    const version = appdirs.versionOf(path.join(dir, name));
+    if (state.skip[version] && appdirs.retire(dir, name)) log.info(`removed ${name} (version ${version} failed before)`);
+  }
+}
+
+const UNINSTALL_KEY = 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SoftwariPrintAgent';
+/** Keep "Apps & features" showing the version that really runs (the installer sets it only once). */
+function syncAppsEntry(version) {
+  if (!IS_WIN || !version) return;
+  try {
+    const opts = { windowsHide: true, encoding: 'utf8', timeout: 15000 };
+    const q = spawnSync('reg.exe', ['query', UNINSTALL_KEY, '/v', 'DisplayVersion'], opts);
+    if (q.status !== 0) return; // no entry: portable copy, or being uninstalled
+    const shown = (/DisplayVersion\s+REG_SZ\s+(\S+)/.exec(q.stdout || '') || [])[1];
+    if (shown === version) return;
+    spawnSync('reg.exe', ['add', UNINSTALL_KEY, '/v', 'DisplayVersion', '/t', 'REG_SZ', '/d', version, '/f'], opts);
+    log.info(`Apps & features version ${shown || '?'} -> ${version}`);
+  } catch (e) {
+    /* cosmetic only */
+  }
+}
+
 /* --------------------------------------------------------------- install */
 
 async function rollback(dir, state, reason) {
@@ -231,6 +267,9 @@ async function rollback(dir, state, reason) {
   note(state, `update to ${p.version} failed (${reason}); version ${p.previousVersion} restored`);
   saveState(dir, state);
   await handover();
+  // The failed copy stays in use until the restored version has taken over.
+  await waitForVersion(p.previousVersion, 60000);
+  removeFailedCopies(dir, state);
 }
 
 async function finalize(dir, state) {
@@ -240,6 +279,7 @@ async function finalize(dir, state) {
   note(state, `updated ${p.previousVersion} -> ${p.version}`);
   saveState(dir, state);
   cleanup(dir, [p.dir || `app-${p.version}`].concat(p.repair ? [] : [p.previousDir]));
+  syncAppsEntry(p.version);
 }
 
 /** A switch made while nobody was signed in is confirmed (or undone) on a later run. */
@@ -332,6 +372,8 @@ async function check() {
   await verifyPending(dir, state);
   if (state.pending) return saveState(dir, state);
   appdirs.tidy(dir); // damaged folders left by older versions (never the active one)
+  removeFailedCopies(dir, state); // also heals PCs rolled back by older updaters
+  syncAppsEntry(installedVersion(dir));
 
   const url = argValue('manifest-url', '') || DEFAULT_MANIFEST;
   const [manifestBytes, sigBytes] = await Promise.all([
@@ -352,7 +394,7 @@ async function check() {
 
   if (!entry) {
     note(state, `no ${platformKey()} build in ${manifest.version}`);
-  } else if (missing.length && cmpVersion(manifest.version, current) >= 0) {
+  } else if (missing.length && cmpVersion(manifest.version, current) >= 0 && !state.skip[manifest.version]) {
     // Damaged install (files removed by a failed reinstall, cleanup tool or antivirus): reinstall
     // a complete copy into a fresh folder, even when it is the same version.
     log.warn(`installation is damaged (missing ${missing.join(', ')}); repairing with ${manifest.version}`);

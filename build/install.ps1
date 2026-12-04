@@ -57,7 +57,10 @@
       throw ('The download stopped before it finished (check the internet connection). Nothing was installed. ' + $_.Exception.Message)
     }
     $size = (Get-Item -LiteralPath $exe).Length
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+    # .NET instead of Get-FileHash: works even when a broken PSModulePath (set by other software)
+    # stops PowerShell from loading its own modules.
+    $stream = [IO.File]::OpenRead($exe)
+    try { $hash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) } finally { $stream.Dispose() }
     if ($size -ne [int64]$entry.size -or $hash -ne ([string]$entry.sha256).ToLowerInvariant()) {
       throw 'The download is incomplete or was changed (size or checksum does not match). Nothing was installed. Try again.'
     }

@@ -138,6 +138,8 @@ async function main() {
     for (let i = 0; i < 40 && (await me()) !== '2.2.1'; i += 1) await sleep(500);
     const st = state();
     check('broken update 2.2.2 rolled back automatically', (await me()) === '2.2.1' && fs.readFileSync(path.join(inst, 'current.txt'), 'utf8') === 'app-2.2.1', `${st.lastResult} (${Math.round((Date.now() - t2) / 1000)} s)`);
+    const left = fs.readdirSync(inst).filter((n) => n.startsWith('app-2.2.2'));
+    check('the failed version is removed (a damaged install can never fall back to it)', left.length === 0, left.join(', ') || 'removed');
     await runUpdater();
     check('broken version is skipped next time', /skipped/.test(state().lastResult || ''), state().lastResult);
   } finally {

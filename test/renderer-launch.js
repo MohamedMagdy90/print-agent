@@ -106,7 +106,7 @@ test('real headless browser starts through the Windows-style loopback path and r
   });
   try {
     assert.equal(result.transport, 'websocket');
-    assert(result.version.includes('Chrome'));
+    assert(/Chrome|Edg/.test(result.version), result.version); // Edge reports "HeadlessEdg/..."
     const page = await result.browser.newPage();
     await page.setViewport({ width: 288, height: 500 });
     await page.setContent('<html><body><h1>Receipt 12</h1><p dir="rtl">اختبار الطباعة</p></body></html>');

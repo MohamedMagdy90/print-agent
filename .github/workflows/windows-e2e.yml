@@ -139,10 +139,14 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       - name: Direct printing
+        if: ${{ !cancelled() }}
         run: node --test test/direct-print.js
       - name: Renderer start-up with Edge
+        if: ${{ !cancelled() }}
         run: node --test test/renderer-launch.js
       - name: Smoke test with Edge
+        if: ${{ !cancelled() }}
         run: node test/smoke.js
       - name: 50-printer rush test with Edge
+        if: ${{ !cancelled() }}
         run: node test/load-test.js all

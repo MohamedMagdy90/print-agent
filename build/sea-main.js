@@ -309,6 +309,16 @@ function taskXml(targetExe, installDir) {
         <StopAtDurationEnd>false</StopAtDurationEnd>
       </Repetition>
     </LogonTrigger>
+    <!-- The logon repetition only starts at the next sign-in. This one also covers the time between
+         installing and the next sign-in (test/windows-e2e.js: a killed supervisor stayed down). -->
+    <TimeTrigger>
+      <Enabled>true</Enabled>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+      <Repetition>
+        <Interval>PT1M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+    </TimeTrigger>
   </Triggers>
   <Principals>
     <Principal id="Users">
@@ -588,8 +598,15 @@ async function uninstall() {
       /* ignore */
     }
   }
-  // The running exe cannot delete itself: remove the folder right after we exit.
-  spawn('cmd.exe', ['/c', `ping 127.0.0.1 -n 4 >nul & rmdir /s /q "${exeDir}"`], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  // The running exe cannot delete itself: remove the folder right after we exit. Verbatim: Node
+  // would otherwise escape the quotes as \" which cmd.exe does not understand, and the folder
+  // (~250 MB) stayed behind (found by test/windows-e2e.js).
+  spawn('cmd.exe', ['/d', '/c', `ping 127.0.0.1 -n 4 >nul & rmdir /s /q "${exeDir}"`], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    windowsVerbatimArguments: true,
+  }).unref();
   messageBox(`${PRODUCT} was removed. Settings and logs stay in C:\\ProgramData\\SoftwariPrintAgent.`);
   process.exit(0);
 }

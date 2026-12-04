@@ -97,6 +97,13 @@ async function runPhase(name, fn) {
 
 /* ------------------------------------------------------------- utilities */
 
+/**
+ * Environment for Windows PowerShell 5.1 children. A runner step in PowerShell 7 leaves its own
+ * module folders in PSModulePath; 5.1 then loads 7's modules and cmdlets such as Get-FileHash or
+ * Get-Acl "are not recognized". A technician's Win+R PowerShell has the normal path.
+ */
+const PS_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath'));
+
 let psSeq = 0;
 /** Run a Windows PowerShell 5.1 script (from a file, so no quoting surprises). */
 function ps(script, timeoutMs) {
@@ -108,6 +115,7 @@ function ps(script, timeoutMs) {
     timeout: timeoutMs || 120000,
     windowsHide: true,
     maxBuffer: 64 * 1024 * 1024,
+    env: PS_ENV,
   });
   fs.rmSync(file, { force: true });
   return { code: r.status, out: String(r.stdout || '').trim(), err: String(r.stderr || '').trim() };
@@ -210,6 +218,7 @@ const roleOf = (p) => (/--role=(\w+)/.exec(p.CommandLine || '') || [null, 'super
 const isAgentProc = (p) => /^SoftwariPrintAgent\.exe$/i.test(p.Name || '');
 /** The supervisor and everything it started (agent, renderer, Edge, spool workers). */
 function treeOf(list, rootPid) {
+  if (!(Number(rootPid) > 4)) return []; // 0 = System Idle: its "tree" is every process
   const kids = new Map();
   for (const p of list) {
     if (!kids.has(p.ParentProcessId)) kids.set(p.ParentProcessId, []);
@@ -352,7 +361,9 @@ function publish(version, exe) {
 }
 /** Point the real SYSTEM updater task at the local test server (same task, same account). */
 function useTestUpdater() {
-  const args = `/d /c set "SPA_UPDATE_TEST_PUBKEY=${TEST_PUB}" && set "SPA_UPDATE_QUIET_MS=5000" && "${EXE}" --role=updater --manifest-url=http://127.0.0.1:${MANIFEST_PORT}/update.json`;
+  // start /wait: the program file is a windowless (GUI) program, which cmd would not wait for, and
+  // the task would end at once instead of running as long as the updater does.
+  const args = `/d /c set "SPA_UPDATE_TEST_PUBKEY=${TEST_PUB}" && set "SPA_UPDATE_QUIET_MS=5000" && start "" /wait "${EXE}" --role=updater --manifest-url=http://127.0.0.1:${MANIFEST_PORT}/update.json`;
   const r = ps(
     `$ErrorActionPreference = 'Stop'\r\n$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ${q(args)} -WorkingDirectory ${q(INSTALL_DIR)}\r\nSet-ScheduledTask -TaskName ${q(UPDATER_TASK)} -Action $a | Out-Null\r\n'ok'`
   );
@@ -527,7 +538,7 @@ async function phaseTechnicianInstall() {
   const r = spawnSync(
     'powershell.exe',
     ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `[Net.ServicePointManager]::SecurityProtocol=3072; Get-Content -Raw -LiteralPath ${q(script)} | iex`],
-    { encoding: 'utf8', timeout: 600000, windowsHide: true }
+    { encoding: 'utf8', timeout: 600000, windowsHide: true, env: PS_ENV }
   );
   const out = `${r.stdout || ''}${r.stderr || ''}`;
   console.log(out.split(/\r?\n/).map((l) => `  | ${l}`).join('\n'));
@@ -922,9 +933,26 @@ async function phaseReinstall() {
   const p1 = st ? st.printers.find((p) => p.name === netName(1)) : null;
   check('reinstall keeps network printers and printer settings', nets === N_NET && p1 && p1.profile.darkness === 'dark', `${nets} network, darkness ${p1 && p1.profile.darkness}`);
   const f = installFacts();
-  check('reinstall restores the normal updater task', f.updaterArgs.trim() === '--role=updater', f.updaterArgs);
+  check('reinstall restores the normal updater task', String(f.updaterArgs || '').trim() === '--role=updater', f.updaterArgs);
+  check('auto-start task re-checks every minute even before the next sign-in', (f.taskTriggers || []).some((t) => /TimeTrigger/.test(t)), JSON.stringify(f.taskTriggers));
   const r = await printTicket(spoolName(5));
   check('prints after the reinstall', accepted(r), r.status);
+
+  // Self-healing with this version's task: the supervisor dies (antivirus, crash) between installing
+  // and the next sign-in. Windows must start it again within ~1 minute.
+  const sv = await supervisorInfo();
+  if (check('supervisor found', sv && sv.supervisor && sv.supervisor.pid)) {
+    const t = Date.now();
+    taskkill(sv.supervisor.pid, true);
+    await sleep(2000);
+    const healed = await waitFor(me, 150000, 2000);
+    check('supervisor killed: Windows starts the agent again by itself', healed, healed ? `after ${Math.round((Date.now() - t) / 1000)} s` : 'not within 150 s');
+    if (!healed) spawnSync('schtasks.exe', ['/Run', '/TN', TASK], { windowsHide: true });
+    await waitFor(async () => {
+      const x = await agentStatus();
+      return x && x.renderer && x.renderer.state === 'ready';
+    }, 120000);
+  }
 }
 
 async function phaseSoak() {
@@ -981,9 +1009,13 @@ async function phaseSoak() {
   }
 }
 
+const isAgentEdge = (p) => /^(msedge|chrome)\.exe$/i.test(p.Name || '') && /softwari-renderer-/i.test(p.CommandLine || '');
+
 async function phaseUninstall() {
   const sup = await supervisorInfo();
-  const treePids = sup ? treeOf(processes(), sup.supervisor.pid).map((p) => p.ProcessId) : [];
+  const rootPid = sup && sup.supervisor ? Number(sup.supervisor.pid) || 0 : 0;
+  const treePids = rootPid > 4 ? treeOf(processes(), rootPid).filter((p) => isAgentProc(p) || /^(msedge|chrome)\.exe$/i.test(p.Name || '')).map((p) => p.ProcessId) : [];
+  info('agent processes before uninstall', `${treePids.length}`);
   const u = silentUninstall();
   check('silent uninstall from the Apps & features command', u.code === 0, `exit ${u.code}: ${u.cmd}`);
   const gone = await waitFor(() => !fs.existsSync(INSTALL_DIR), 60000, 1000);
@@ -994,7 +1026,7 @@ async function phaseUninstall() {
   check('no Run-key fallback left behind', !f.runKey);
   check('shortcuts removed', SHORTCUTS.every((s) => !fs.existsSync(s)));
   const list = processes();
-  const left = list.filter((p) => isAgentProc(p) || treePids.includes(p.ProcessId));
+  const left = list.filter((p) => isAgentProc(p) || isAgentEdge(p) || (treePids.includes(p.ProcessId) && /^(msedge|chrome)\.exe$/i.test(p.Name || '')));
   check('no agent, renderer or Edge process left running', left.length === 0, left.map((p) => `${p.Name}:${p.ProcessId}`).join(', '));
   check('port 2182 is free', !(await me()) && (await call('GET', `${AGENT}/me`, null, null, 2000)).status === 0);
   check('settings and logs kept in ProgramData (as documented)', fs.existsSync(path.join(DATA_DIR, 'config.json')));
