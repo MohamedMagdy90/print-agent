@@ -9,11 +9,11 @@
 #
 # Runs on every push and pull request, and by hand (Actions > Windows tests > Run workflow) with an
 # optional soak test of up to 4 hours. Pushing any branch named soak/... runs it with a 2-hour soak
-# (works before this file is on main, which the Run workflow button needs).
+# (windows-soak.yml; works before this file is on main, which the Run workflow button needs).
 name: Windows tests
 on:
   push:
-    branches: [main, 'staging/**', 'soak/**']
+    branches: [main, 'staging/**']
     paths-ignore: ['docs/**', '**/*.md']
   pull_request:
     paths-ignore: ['docs/**', '**/*.md']
@@ -110,7 +110,7 @@ jobs:
           path: dist
       - name: Lifecycle test (old ${{ needs.build.outputs.old }} -> new ${{ needs.build.outputs.new }}, broken ${{ needs.build.outputs.broken }})
         env:
-          E2E_SOAK_MINUTES: ${{ inputs.soak_minutes || (startsWith(github.ref, 'refs/heads/soak/') && '120') || '0' }}
+          E2E_SOAK_MINUTES: ${{ inputs.soak_minutes || '0' }}
           E2E_REPORT: ${{ runner.temp }}/e2e/results.json
           E2E_LOGS: ${{ runner.temp }}/e2e/agent-logs
         run: |

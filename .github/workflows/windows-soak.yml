@@ -1,0 +1,19 @@
+# Long daily-operation test on Windows: push any branch named soak/..., for example
+#   git push origin HEAD:soak/2.3.0
+# to run the full Windows lifecycle test (windows-e2e.yml) plus a 2-hour soak: steady orders,
+# memory/handle growth, lost tickets, idle printing workers stopping after 30 minutes.
+#
+# Separate from windows-e2e.yml because that one skips pushes without code changes, and a soak
+# branch usually points at a commit that is already tested. It also calls windows-e2e.yml exactly
+# the way the release gate in release.yml does.
+name: Windows soak
+on:
+  push:
+    branches: ['soak/**']
+permissions:
+  contents: read
+jobs:
+  soak:
+    uses: ./.github/workflows/windows-e2e.yml
+    with:
+      soak_minutes: '120'
