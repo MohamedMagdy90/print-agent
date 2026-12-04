@@ -6,6 +6,37 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { IS_WIN, killTree } = require('../env');
 
+/**
+ * Remove renderer profiles left in TEMP when a browser still held a file at shutdown (Windows
+ * EBUSY). The renderer restarts every few hundred tickets and once a day, so over months these
+ * would fill the disk of a POS PC. A folder is renamed first: Windows refuses that while any file
+ * inside is open, so a profile in use is never touched. Never throws.
+ */
+function sweepOldProfiles(tempDir, log, maxAgeMs = 10 * 60 * 1000) {
+  let names = [];
+  try {
+    names = fs.readdirSync(tempDir);
+  } catch (e) {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of names) {
+    if (!/^softwari-renderer-[A-Za-z0-9]{6}(\.old)?$/.test(name)) continue;
+    const dir = path.join(tempDir, name);
+    try {
+      if (Date.now() - fs.statSync(dir).mtimeMs < maxAgeMs) continue;
+      const trash = name.endsWith('.old') ? dir : `${dir}.old`;
+      if (trash !== dir) fs.renameSync(dir, trash);
+      fs.rmSync(trash, { recursive: true, force: true });
+      removed += 1;
+    } catch (e) {
+      /* in use or already gone: next start */
+    }
+  }
+  if (removed && log) log.info(`removed ${removed} leftover renderer profile${removed === 1 ? '' : 's'}`);
+  return removed;
+}
+
 function shortError(value) {
   return String(value || '')
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
@@ -26,6 +57,8 @@ async function launchRenderer({
   attemptMs = 12000,
 }) {
   if (!executables.length) throw new Error('No renderer found: install Microsoft Edge or Google Chrome');
+  // Windows only: elsewhere a rename succeeds even while a browser uses the folder.
+  if (IS_WIN) sweepOldProfiles(tempDir, log);
 
   const deadline = Date.now() + totalMs;
   const failures = [];
@@ -208,4 +241,4 @@ async function launchRenderer({
   );
 }
 
-module.exports = { launchRenderer, shortError };
+module.exports = { launchRenderer, shortError, sweepOldProfiles };

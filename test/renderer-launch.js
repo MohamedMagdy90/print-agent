@@ -6,11 +6,17 @@ const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
-const { launchRenderer } = require('../src/render/launch');
+const { launchRenderer, sweepOldProfiles } = require('../src/render/launch');
 
 function fixture(t) {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spa-launch-test-'));
-  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  t.after(() => {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+    } catch (e) {
+      /* Windows: a closing browser may still hold a profile file; a temp folder may stay */
+    }
+  });
   const lines = [], launches = [], children = [];
   const log = { info: (s) => lines.push(s), warn: (s) => lines.push(s) };
   function spawnBrowser(exe, args) {
@@ -114,4 +120,23 @@ test('real headless browser starts through the Windows-style loopback path and r
     assert(png.length > 1000);
     assert.equal(await page.$eval('h1', (el) => el.textContent), 'Receipt 12');
   } finally { await result.browser.close(); }
+});
+
+test('leftover renderer profiles are swept; fresh ones and other folders stay', (t) => {
+  const f = fixture(t);
+  const mk = (name, ageMs) => {
+    const dir = path.join(f.tempDir, name);
+    fs.mkdirSync(path.join(dir, 'Default'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'Default', 'Preferences'), '{}');
+    const when = new Date(Date.now() - ageMs);
+    fs.utimesSync(dir, when, when);
+    return dir;
+  };
+  const old1 = mk('softwari-renderer-aB3dE5', 3600000);
+  const old2 = mk('softwari-renderer-zZ9yY8.old', 3600000);
+  const fresh = mk('softwari-renderer-Q1w2E3', 1000);
+  const other = mk('someone-elses-profile', 3600000);
+  assert.equal(sweepOldProfiles(f.tempDir, null), 2);
+  assert(!fs.existsSync(old1) && !fs.existsSync(old2));
+  assert(fs.existsSync(fresh) && fs.existsSync(other));
 });

@@ -115,7 +115,7 @@ async function main() {
       check('GET /me answers like the old agent', me.json.status === 'success');
       const pr = await req('GET', '/getPrinters');
       const names = (pr.json.data || []).map((p) => p.printerName);
-      check('GET /getPrinters -> data[].printerName', names.length === 4 && names.includes('Kitchen'), names.join(', '));
+      check('GET /getPrinters -> data[].printerName', ['Kitchen', 'Receipt', 'Bar 58', 'Dead'].every((n) => names.includes(n)), names.join(', ')); // Windows adds its own (PDF, XPS)
 
       const pre = await fetch(`${BASE}/print`, {
         method: 'OPTIONS',
