@@ -12,10 +12,8 @@ import PrintTableUpdatePage from "../views/TableUpdateReceipt";
 import { API } from "../config/config";
 
 export const DIRECT_PRINT_ENABLED = import.meta.env.VITE_DIRECT_PRINT_ENABLED === "true";
-// Always the newest stable Print Agent: GitHub resolves "latest" to the most recent release, so
-// this never needs updating when a new version is published.
-export const LATEST_AGENT_DOWNLOAD =
-  "https://github.com/MohamedMagdy90/print-agent/releases/latest/download/SoftwariPrintAgentSetup.zip";
+// Always the newest stable Print Agent (GitHub "latest" release): never needs updating.
+export { LATEST_AGENT_DOWNLOAD } from "./PrintAgentLinks";
 export const DIRECT_PRINT_SERVER =
   typeof window !== "undefined" ? new URL(API || "/api/v1", window.location.origin).origin : "";
 

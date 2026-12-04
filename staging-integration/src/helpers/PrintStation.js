@@ -92,15 +92,6 @@ export function getPrintStationMode() {
   // chosen before the choice was tied to a POS: bound on the first signed-in screen (bindMainPcChoice)
   if (!bound) return "on";
   const room = getPrintRoom();
-  // pos-room-fix: a choice made while sign-ins lacked the till was bound to "undefined<tenant>";
-  // it belongs to the till this device is signed in to now (same business).
-  if (room && room !== bound && /^(undefined|null)/.test(bound)) {
-    const tenant = String(getUserDetailsInLocalStorage()?.user?.tenant || "");
-    if (tenant && bound.replace(/^(undefined|null)/, "") === tenant) {
-      write(MODE_ROOM_KEY, room);
-      return "on";
-    }
-  }
   return !room || room === bound ? "on" : "auto";
 }
 export function setPrintStationMode(mode) {
@@ -248,18 +239,6 @@ export function getDeviceLabel() {
   }
 }
 
-// pos-room-fix: why the server last refused THIS device as print station ("unauthorized", ...);
-// null = accepted or not asked. Shown in Print Settings instead of failing silently.
-let lastRefusal = null;
-export function getStationRefusal() {
-  return lastRefusal;
-}
-export function setStationRefusal(reason) {
-  const next = reason ? String(reason) : null;
-  if (next === lastRefusal) return;
-  lastRefusal = next;
-  notify(PRINT_STATION_STATUS_EVENT);
-}
 // Last station status pushed by the server for this POS (shown in Print Settings).
 let lastStatus = null;
 export function getPrintStationStatus() {
