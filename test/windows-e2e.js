@@ -388,6 +388,8 @@ async function runUpdater(label) {
   let sawRunning = false;
   const end = Date.now() + 8 * 60 * 1000;
   let state = {};
+  let lastProcCheck = 0;
+  let running = true;
   while (Date.now() < end) {
     r = await call('GET', `${AGENT}/me`, null, null, 1500);
     if (r.status !== 200) {
@@ -397,10 +399,14 @@ async function runUpdater(label) {
       longestDown = Math.max(longestDown, Date.now() - downSince);
       downSince = 0;
     }
-    const running = taskState(UPDATER_TASK) === 'Running';
-    sawRunning = sawRunning || running;
+    // The updater process itself (the task status is not reliable for this).
+    if (Date.now() - lastProcCheck > 2000) {
+      lastProcCheck = Date.now();
+      running = processes().some((p) => isAgentProc(p) && roleOf(p) === 'updater') || taskState(UPDATER_TASK) === 'Running';
+      sawRunning = sawRunning || running;
+    }
     state = updateState();
-    if (!running && (state.lastCheckAt || 0) >= t0 - 2000 && !state.pending) break;
+    if (!running && (sawRunning || (state.lastCheckAt || 0) >= t0) && !state.pending && Date.now() - t0 > 5000) break;
     await sleep(500);
   }
   if (downSince) longestDown = Math.max(longestDown, Date.now() - downSince);
@@ -900,12 +906,21 @@ async function phaseRepair() {
   const dmg = path.join(INSTALL_DIR, cur, 'node_modules', 'pngjs');
   fs.rmSync(dmg, { recursive: true, force: true });
   check('install damaged on purpose (a library deleted, like an antivirus would)', !fs.existsSync(dmg), dmg);
+  const others = fs.readdirSync(INSTALL_DIR).filter((n) => /^app-/.test(n) && n !== cur);
   await call('POST', `${CONTROL}/restart-agent`, null, null, 5000);
   await sleep(4000);
   const alive = await waitFor(me, 60000);
-  check('damaged install: the agent still starts and answers', alive && alive.version === v.new, alive && alive.version);
+  // With a complete older copy next to it (the previous version is kept until the next update),
+  // the agent starts from that copy; otherwise from the damaged one and reports the damage.
+  check('damaged install: the agent still starts and answers', alive, alive ? `running ${alive.version}; other copies: ${others.join(', ') || 'none'}` : '');
   const st = await agentStatus();
-  check('damaged install is reported on the status page', st && st.install && st.install.missing && st.install.missing.length > 0, st && JSON.stringify(st.install));
+  if (alive && alive.version === v.new) {
+    check('damaged install is reported on the status page', st && st.install && st.install.missing && st.install.missing.length > 0, st && JSON.stringify(st.install));
+  } else {
+    info('damaged install', `started from the complete copy ${st && st.install ? st.install.dir : '?'} instead`);
+  }
+  const pr = await printTicket(netName(14), { timeoutMs: 60000 });
+  check('damaged install: tickets still print', accepted(pr), pr.status);
   publish(v.new, NEW);
   const u = await runUpdater('repair');
   const m = await waitFor(async () => {
