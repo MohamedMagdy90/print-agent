@@ -127,11 +127,14 @@ Section 2 numbers come from a fast Linux machine and section 2b from GitHub's Wi
 
 ## 6. Publishing 2.3.0 (only after sections 3–5)
 
+**Released 2026-12-05 by owner decision before the section 3 hardware checks.** Reason: the download button, Setup Center and install command gave 2.2.3, which has no direct printing, so a staging till lost phone printing after a reinstall. Tag `v2.3.0` on 7b6f50e (agent code identical to the soak-tested a9a8763). The section 3 hardware items stay open as checks to do after the release.
+
+
 Publishing reaches every installed PC within 6 hours, and there is no staged rollout. For a pilot, tag `v2.3.0-rc.3` first. The workflow publishes any version containing `-` as a pre-release that never becomes "latest", so the download button, the install command and installed PCs ignore it. Install it on pilot PCs by hand.
 
 The download links never need editing. After each stable release the workflow checks that `latest/download/SoftwariPrintAgentSetup.zip`, `install.ps1` and `update.json` point to the new version, and the build fails visibly if they don't.
 
-1. [ ] Commit, then `git tag v2.3.0 && git push origin v2.3.0`. The workflow builds, signs and publishes the release as Latest.
+1. [x] Commit, then `git tag v2.3.0 && git push origin v2.3.0`. The workflow builds, signs and publishes the release as Latest.
 2. [ ] Check the release has `SoftwariPrintAgentSetup.exe`, `.zip`, `update.json`, `update.json.sig` and `install.ps1`.
 3. [ ] **Submit the installer to Microsoft.** This is free, and needed for every release while the installer is unsigned:
    - open https://www.microsoft.com/wdsi/filesubmission and choose **Software developer**
