@@ -48,10 +48,15 @@ const TASK = PRODUCT;
 const UPDATER_TASK = `${PRODUCT} Updater`;
 const UNINSTALL_KEY = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SoftwariPrintAgent';
 const RUN_KEY = 'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
-const SHORTCUTS = [
-  path.join(process.env.ProgramData || 'C:\\ProgramData', 'Microsoft', 'Windows', 'Start Menu', 'Programs', `${PRODUCT}.url`),
-  path.join(process.env.PUBLIC || 'C:\\Users\\Public', 'Desktop', `${PRODUCT}.url`),
+// Start menu + desktop. Up to 2.3.0 the shortcuts were web links (.url) that only opened the status
+// page; since 2.3.1 they are .lnk shortcuts that also start a closed agent (SoftwariPrintAgent.exe --open).
+const SHORTCUT_DIRS = [
+  path.join(process.env.ProgramData || 'C:\\ProgramData', 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+  path.join(process.env.PUBLIC || 'C:\\Users\\Public', 'Desktop'),
 ];
+const SHORTCUT_FILES = SHORTCUT_DIRS.flatMap((d) => [path.join(d, `${PRODUCT}.lnk`), path.join(d, `${PRODUCT}.url`)]);
+const shortcutIn = (dir) => ['.lnk', '.url'].map((e) => path.join(dir, `${PRODUCT}${e}`)).find((f) => fs.existsSync(f)) || null;
+const DESKTOP_LNK = path.join(SHORTCUT_DIRS[1], `${PRODUCT}.lnk`);
 const AGENT = 'http://127.0.0.1:2182';
 const CONTROL = 'http://127.0.0.1:2183';
 const POS_ORIGIN = 'https://e2e.softwari.com';
@@ -569,7 +574,7 @@ async function phaseInstalledLayout(expectVersion) {
   check('auto-start task exists and starts the program', f.task && f.taskExec.toLowerCase().includes('softwariprintagent.exe'), `${f.taskExec} (group ${f.taskGroup})`);
   check('updater task exists and runs as SYSTEM', f.updater && /system|S-1-5-18/i.test(f.updaterUser), `${f.updaterUser} ${f.updaterArgs}`);
   check('listed in Apps & features with an uninstall command', f.appsEntry && /--uninstall \/S/.test(f.quietUninstall), `${f.displayVersion} | ${f.quietUninstall}`);
-  check('Start menu and desktop shortcuts exist', SHORTCUTS.every((s) => fs.existsSync(s)));
+  check('Start menu and desktop shortcuts exist', SHORTCUT_DIRS.every((d) => shortcutIn(d)), SHORTCUT_DIRS.map((d) => path.basename(shortcutIn(d) || '-')).join(', '));
   check('settings folder exists and Windows users may write to it', fs.existsSync(DATA_DIR) && /Modify|FullControl/.test(f.dataAcl || ''), f.dataAcl);
   const page = await call('GET', `${AGENT}/`, null, null, 10000);
   check('status page opens', page.status === 200 && page.text.includes(PRODUCT), page.status);
@@ -605,7 +610,29 @@ async function phasePrinters() {
   check(`${v.old}: tickets print on a Windows printer and a network printer`, accepted(a) && accepted(b) && got, `${a.status}/${b.status}`);
 }
 
+/**
+ * Make the auto-start task look like one created by a 2.2.x installer (sign-in trigger only, no
+ * every-minute TimeTrigger), whatever the old release under test registered. The new version must
+ * upgrade it by itself after the automatic update (checked in phase 7).
+ */
+function simulateOldAutostartTask() {
+  const r = psJson(
+    [
+      `$x = (schtasks.exe /Query /TN ${q(TASK)} /XML | Out-String)`,
+      "$x = $x -replace '(?s)<!--.*?-->', '' -replace '(?s)\\s*<TimeTrigger>.*?</TimeTrigger>', '' -replace '\\s*\\[spa-autostart-\\d+\\]', ''",
+      '$f = Join-Path $env:TEMP "spa-old-task.xml"',
+      '[IO.File]::WriteAllText($f, $x.Trim(), [Text.Encoding]::Unicode)',
+      `$o = schtasks.exe /Create /TN ${q(TASK)} /XML $f /F 2>&1 | Out-String`,
+      '[ordered]@{ code = $LASTEXITCODE; out = $o.Trim() } | ConvertTo-Json -Compress',
+    ].join('\r\n')
+  );
+  const f = installFacts();
+  const old = f.task && !(f.taskTriggers || []).some((t) => /TimeTrigger/.test(t));
+  check('auto-start task set back to the 2.2.x definition (sign-in trigger only)', old, `${JSON.stringify(f.taskTriggers)} ${r ? r.out : ''}`);
+}
+
 async function phaseUpdate() {
+  simulateOldAutostartTask();
   publish(v.new, NEW);
   // Keep the POS printing during the update: one ticket every 1.5 s.
   let streaming = true;
@@ -859,23 +886,57 @@ async function phaseRecovery() {
   const st = await agentStatus();
   check('settings restored after the test', st && st.printers.filter((p) => p.source === 'network').length === N_NET);
 
-  // The supervisor itself dies (antivirus, crash). Windows should start it again.
+  // This PC was installed by the previous release, whose auto-start task only re-checks after the next
+  // sign-in, and was then updated automatically. The new version must upgrade the task (and the old
+  // web-link shortcuts) by itself: the agent asks the SYSTEM updater for a check after its first start.
+  const upgraded = await waitFor(() => {
+    const f = installFacts();
+    return (f.taskTriggers || []).some((t) => /TimeTrigger/.test(t)) ? f : null;
+  }, 6 * 60 * 1000, 10000);
+  check('auto-updated PC: auto-start task upgraded to re-check every minute (no reinstall)', upgraded, upgraded ? JSON.stringify(upgraded.taskTriggers) : 'still the old task after 6 min');
+  const oldLinks = SHORTCUT_DIRS.filter((d) => fs.existsSync(path.join(d, `${PRODUCT}.url`)));
+  check('auto-updated PC: shortcuts replaced by ones that start the agent', fs.existsSync(DESKTOP_LNK) && oldLinks.length === 0, SHORTCUT_DIRS.map((d) => path.basename(shortcutIn(d) || '-')).join(', '));
+  const waitReady = () =>
+    waitFor(async () => {
+      const x = await agentStatus();
+      return x && x.renderer && x.renderer.state === 'ready';
+    }, 120000);
+
+  // "End task" in Task Manager / antivirus / crash takes the supervisor down with the agent.
+  // Windows must start it again by itself within about a minute.
   const s = await supervisorInfo();
   if (check('supervisor found', s && s.supervisor && s.supervisor.pid)) {
     const t = Date.now();
     taskkill(s.supervisor.pid, true);
     await sleep(2000);
-    const healed = await waitFor(me, 150000, 2000);
-    info('supervisor killed: Windows restarted it by itself', healed ? `yes, after ${Math.round((Date.now() - t) / 1000)} s` : 'no (not within 150 s; it starts again at the next sign-in)');
+    info('agent fully closed (supervisor + agent + renderer)', (await me()) ? 'already back (the every-minute check fired)' : 'yes');
+    const healed = await waitFor(me, 120000, 2000);
+    check('closed in Task Manager: back by itself within 2 minutes', healed, healed ? `after ${Math.round((Date.now() - t) / 1000)} s` : 'not within 120 s');
     if (!healed) {
       spawnSync('schtasks.exe', ['/Run', '/TN', TASK], { windowsHide: true });
-      const started = await waitFor(me, 90000);
-      check('the auto-start task starts the agent (what happens at sign-in / boot)', started);
-    } else check('agent running again after the supervisor was killed', healed);
-    await waitFor(async () => {
-      const x = await agentStatus();
-      return x && x.renderer && x.renderer.state === 'ready';
-    }, 120000);
+      check('the auto-start task starts the agent (what happens at sign-in / boot)', await waitFor(me, 90000));
+    }
+    await waitReady();
+  }
+
+  // Closed agent + double-click on the desktop shortcut: it must start the agent (it used to only open
+  // a web page that could not load). The every-minute task is paused so only the shortcut can do it.
+  const s2 = await supervisorInfo();
+  if (fs.existsSync(DESKTOP_LNK) && s2 && s2.supervisor && s2.supervisor.pid) {
+    spawnSync('schtasks.exe', ['/Change', '/TN', TASK, '/DISABLE'], { windowsHide: true });
+    taskkill(s2.supervisor.pid, true);
+    await sleep(2000);
+    const closed = !(await me());
+    const t = Date.now();
+    spawn('explorer.exe', [DESKTOP_LNK], { detached: true, stdio: 'ignore' }).unref();
+    const back = await waitFor(me, 45000, 1000);
+    spawnSync('schtasks.exe', ['/Change', '/TN', TASK, '/ENABLE'], { windowsHide: true });
+    check('desktop shortcut starts a closed agent', closed && back, back ? `answering ${Math.round((Date.now() - t) / 1000)} s after the double-click` : closed ? 'not within 45 s' : 'agent was not closed');
+    if (!back) {
+      spawnSync('schtasks.exe', ['/Run', '/TN', TASK], { windowsHide: true });
+      await waitFor(me, 90000);
+    }
+    await waitReady();
   }
 }
 
@@ -950,6 +1011,7 @@ async function phaseReinstall() {
   const f = installFacts();
   check('reinstall restores the normal updater task', String(f.updaterArgs || '').trim() === '--role=updater', f.updaterArgs);
   check('auto-start task re-checks every minute even before the next sign-in', (f.taskTriggers || []).some((t) => /TimeTrigger/.test(t)), JSON.stringify(f.taskTriggers));
+  check('reinstall: shortcuts start the agent (no web links left)', fs.existsSync(DESKTOP_LNK) && SHORTCUT_DIRS.every((d) => !fs.existsSync(path.join(d, `${PRODUCT}.url`))), SHORTCUT_DIRS.map((d) => path.basename(shortcutIn(d) || '-')).join(', '));
   const r = await printTicket(spoolName(5));
   check('prints after the reinstall', accepted(r), r.status);
 
@@ -1039,7 +1101,7 @@ async function phaseUninstall() {
   check('auto-start and updater tasks removed', !f.task && !f.updater);
   check('removed from Apps & features', !f.appsEntry);
   check('no Run-key fallback left behind', !f.runKey);
-  check('shortcuts removed', SHORTCUTS.every((s) => !fs.existsSync(s)));
+  check('shortcuts removed', SHORTCUT_FILES.every((f) => !fs.existsSync(f)), SHORTCUT_FILES.filter((f) => fs.existsSync(f)).join(', '));
   const list = processes();
   const left = list.filter((p) => isAgentProc(p) || isAgentEdge(p) || (treePids.includes(p.ProcessId) && /^(msedge|chrome)\.exe$/i.test(p.Name || '')));
   check('no agent, renderer or Edge process left running', left.length === 0, left.map((p) => `${p.Name}:${p.ProcessId}`).join(', '));

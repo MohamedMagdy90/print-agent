@@ -247,6 +247,20 @@ function syncAppsEntry(version) {
   }
 }
 
+/**
+ * PCs installed by an older version keep that version's auto-start task (no every-minute check
+ * before the next sign-in, so an agent closed in Task Manager stayed down) and its web-link
+ * shortcuts. Bring both up to date on every check; the agent asks for a check right after updating.
+ */
+function ensureAutostart(dir) {
+  if (!IS_WIN || !isSea()) return;
+  try {
+    require('./win/autostart').ensure(dir, log);
+  } catch (error) {
+    log.warn('could not check the auto-start task:', error.message);
+  }
+}
+
 /* --------------------------------------------------------------- install */
 
 async function rollback(dir, state, reason) {
@@ -374,6 +388,7 @@ async function check() {
   appdirs.tidy(dir); // damaged folders left by older versions (never the active one)
   removeFailedCopies(dir, state); // also heals PCs rolled back by older updaters
   syncAppsEntry(installedVersion(dir));
+  ensureAutostart(dir);
 
   const url = argValue('manifest-url', '') || DEFAULT_MANIFEST;
   const [manifestBytes, sigBytes] = await Promise.all([

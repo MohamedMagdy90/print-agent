@@ -8,6 +8,8 @@
  *   <install dir>\SoftwariPrintAgent.exe   -> supervisor (started by Windows at logon)
  *   SoftwariPrintAgent.exe --role=...      -> internal worker roles
  *   SoftwariPrintAgent.exe --uninstall     -> remove (also from "Apps & features")
+ *   SoftwariPrintAgent.exe --open          -> Start menu / desktop shortcut: start the agent if it is
+ *                                             not running, then open the status page
  *   any --extract=<dir>                    -> portable copy without installing (support/testing)
  *
  * Built-in modules only: the app itself is unpacked from the embedded payload.
@@ -294,83 +296,22 @@ function replaceOldAgent(installDir, dataDir) {
 
 /* ------------------------------------------------------------- the task */
 
-function taskXml(targetExe, installDir) {
-  return `<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Author>Softwari</Author>
-    <Description>Keeps the Softwari Print Agent (localhost:${PORT}) running for every signed-in user. Re-checks every minute.</Description>
-  </RegistrationInfo>
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-      <Repetition>
-        <Interval>PT1M</Interval>
-        <StopAtDurationEnd>false</StopAtDurationEnd>
-      </Repetition>
-    </LogonTrigger>
-    <!-- The logon repetition only starts at the next sign-in. This one also covers the time between
-         installing and the next sign-in (test/windows-e2e.js: a killed supervisor stayed down). -->
-    <TimeTrigger>
-      <Enabled>true</Enabled>
-      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
-      <Repetition>
-        <Interval>PT1M</Interval>
-        <StopAtDurationEnd>false</StopAtDurationEnd>
-      </Repetition>
-    </TimeTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Users">
-      <GroupId>S-1-5-32-545</GroupId>
-      <RunLevel>LeastPrivilege</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>true</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
-    <IdleSettings>
-      <StopOnIdleEnd>false</StopOnIdleEnd>
-      <RestartOnIdle>false</RestartOnIdle>
-    </IdleSettings>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <Enabled>true</Enabled>
-    <Hidden>false</Hidden>
-    <RunOnlyIfIdle>false</RunOnlyIfIdle>
-    <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>4</Priority>
-    <RestartOnFailure>
-      <Interval>PT1M</Interval>
-      <Count>999</Count>
-    </RestartOnFailure>
-  </Settings>
-  <Actions Context="Users">
-    <Exec>
-      <Command>"${xmlEscape(targetExe)}"</Command>
-      <WorkingDirectory>${xmlEscape(installDir)}</WorkingDirectory>
-    </Exec>
-  </Actions>
-</Task>`;
+/**
+ * Auto-start task and shortcuts live in the app (src/win/autostart.js), so the installer and the
+ * SYSTEM updater use the same definition: the updater upgrades PCs installed by older versions.
+ */
+function loadAutostart(appDir) {
+  const file = path.join(appDir, 'src', 'win', 'autostart.js');
+  if (!fs.existsSync(file)) throw new Error('installer payload is damaged (src/win/autostart.js missing); download the setup again');
+  return createRequire(file)(file);
 }
 
-function registerTask(targetExe, installDir) {
-  const file = path.join(os.tmpdir(), `spa-task-${process.pid}.xml`);
-  fs.writeFileSync(file, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(taskXml(targetExe, installDir), 'utf16le')]));
-  const r = run('schtasks.exe', ['/Create', '/TN', TASK_NAME, '/XML', file, '/F']);
-  try {
-    fs.unlinkSync(file);
-  } catch (e) {
-    /* ignore */
-  }
-  if (r.code === 0) return 'scheduled task (logon + every minute + restart on failure)';
+function registerTask(autostart, targetExe, installDir) {
+  const r = autostart.registerTask(targetExe, installDir);
+  if (r.ok) return r.detail;
   // Locked-down PCs: fall back to the classic Run key; the supervisor still self-heals the agent.
   run('reg.exe', ['add', 'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'SoftwariPrintAgent', '/t', 'REG_SZ', '/d', `"${targetExe}"`, '/f']);
-  return `Run key (scheduled task refused: ${(r.stderr || r.stdout).trim().split(/\r?\n/)[0]})`;
+  return `Run key (scheduled task refused: ${r.detail})`;
 }
 
 function updaterTaskXml(targetExe, installDir) {
@@ -446,22 +387,11 @@ function registerUninstall(targetExe, installDir, version) {
   add('NoRepair', 'REG_DWORD', 1);
 }
 
-/** "Softwari Print Agent" shortcuts (Start menu + desktop) that open the status page. */
-function shortcutPaths() {
+/** Every shortcut file the installer may have created (current .lnk and the older .url links). */
+function shortcutFiles() {
   const programs = path.join(process.env.ProgramData || 'C:\\ProgramData', 'Microsoft', 'Windows', 'Start Menu', 'Programs');
   const desktop = path.join(process.env.PUBLIC || 'C:\\Users\\Public', 'Desktop');
-  return [path.join(programs, `${PRODUCT}.url`), path.join(desktop, `${PRODUCT}.url`)];
-}
-
-function createShortcuts(targetExe) {
-  const body = `[InternetShortcut]\r\nURL=http://localhost:${PORT}/\r\nIconFile=${targetExe}\r\nIconIndex=0\r\n`;
-  for (const file of shortcutPaths()) {
-    try {
-      fs.writeFileSync(file, body);
-    } catch (e) {
-      /* optional */
-    }
-  }
+  return [programs, desktop].flatMap((d) => [path.join(d, `${PRODUCT}.lnk`), path.join(d, `${PRODUCT}.url`)]);
 }
 
 /* --------------------------------------------------------------- install */
@@ -477,6 +407,7 @@ async function install() {
   const dataDir = path.join(process.env.ProgramData || 'C:\\ProgramData', 'SoftwariPrintAgent');
   const targetExe = path.join(installDir, EXE_NAME);
   let version = '';
+  let autostart = null;
   const step = async (label, fn) => {
     if (!silent) process.stdout.write(`  ${label.padEnd(44, '.')} `);
     const res = await fn();
@@ -518,6 +449,7 @@ async function install() {
       if (!ad) throw new Error('installer payload is damaged (src/appdirs.js missing); download the setup again');
       const appName = ad.place(installDir, path.join(staging, 'app'), version);
       ad.setCurrent(installDir, appName);
+      autostart = loadAutostart(path.join(installDir, appName));
       try {
         fs.rmSync(staging, { recursive: true, force: true });
       } catch (e) {
@@ -538,7 +470,7 @@ async function install() {
       run('icacls.exe', [dataDir, '/grant', '*S-1-5-32-545:(OI)(CI)M', '/T', '/Q']);
     });
 
-    await step('Auto-start and self-healing', async () => registerTask(targetExe, installDir));
+    await step('Auto-start and self-healing', async () => registerTask(autostart, targetExe, installDir));
     await step('Automatic updates', async () => registerUpdaterTask(targetExe, installDir));
 
     await step('Starting the agent', async () => {
@@ -558,7 +490,7 @@ async function install() {
     });
 
     registerUninstall(targetExe, installDir, version);
-    createShortcuts(targetExe);
+    autostart.createShortcuts(targetExe, installDir);
 
     out('');
     if (/^ok/.test(alive)) {
@@ -591,7 +523,7 @@ async function uninstall() {
   run('reg.exe', ['delete', 'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'SoftwariPrintAgent', '/f']);
   run('taskkill.exe', ['/F', '/T', '/IM', EXE_NAME, '/FI', `PID ne ${process.pid}`]);
   run('reg.exe', ['delete', UNINSTALL_KEY, '/f']);
-  for (const file of shortcutPaths()) {
+  for (const file of shortcutFiles()) {
     try {
       fs.unlinkSync(file);
     } catch (e) {
@@ -611,6 +543,33 @@ async function uninstall() {
   process.exit(0);
 }
 
+/* ------------------------------------------------------------- shortcut */
+
+/**
+ * The Start menu / desktop shortcut. Starts the agent when it is not running (closed in Task
+ * Manager, crashed, killed by antivirus), the same way Windows does - through the auto-start task,
+ * as the signed-in user - or directly if that task is not there. Then opens the status page.
+ */
+async function openStatus() {
+  const url = `http://localhost:${PORT}/`;
+  if (!(await agentAlive())) {
+    let direct = run('schtasks.exe', ['/Run', '/TN', TASK_NAME]).code !== 0;
+    if (direct) spawn(exe, [], { cwd: exeDir, detached: true, stdio: 'ignore' }).unref();
+    for (let i = 0; i < 60; i += 1) {
+      if (await agentAlive()) break;
+      // the task may be busy or refused to start it: start the supervisor directly (one instance only)
+      if (i === 16 && !direct) {
+        direct = true;
+        spawn(exe, [], { cwd: exeDir, detached: true, stdio: 'ignore' }).unref();
+      }
+      await sleep(500);
+    }
+  }
+  spawn('explorer.exe', [url], { detached: true, stdio: 'ignore' }).unref();
+  await sleep(1000);
+  process.exit(0);
+}
+
 /* --------------------------------------------------------------- dispatch */
 
 function runApp() {
@@ -622,6 +581,8 @@ if (args.some((a) => String(a).startsWith('--role='))) {
   runApp();
 } else if (has('--uninstall', '/uninstall')) {
   uninstall();
+} else if (has('--open', '/open') && IS_WIN && fs.existsSync(appMain)) {
+  openStatus();
 } else if (extractTo) {
   const dir = path.resolve(extractTo);
   fs.mkdirSync(dir, { recursive: true });

@@ -56,7 +56,7 @@ Run as administrator: `SoftwariPrintAgentSetup.exe /S`. Exit code 0 means instal
 | Settings and logs | `C:\ProgramData\SoftwariPrintAgent\` (logs are in `logs\`) |
 | Auto-start and self-healing | Task Scheduler: **Softwari Print Agent** |
 | Automatic updates | Task Scheduler: **Softwari Print Agent Updater** |
-| Status page | http://localhost:2182/ and the **Softwari Print Agent** desktop / Start menu shortcut |
+| Status page | http://localhost:2182/ and the **Softwari Print Agent** desktop / Start menu shortcut (it also starts the agent if it was closed) |
 
 Installing again over an existing install is safe. Settings and printers are kept, and a damaged install is repaired.
 
@@ -114,7 +114,7 @@ Only needed when direct printing is enabled for the restaurant. Phone and tablet
 | Phone: **"May not have printed"** | The printer didn't confirm. Check the paper before reprinting to avoid duplicates. |
 | Status page: **"Pairing refused or revoked"** | Create a new pairing code in the POS and connect again (section 4). |
 | Status page: **"Installation damaged · repairing"** | Wait a few minutes; it repairs itself. If it stays, run the installer again (section 2). |
-| Status page doesn't open | Restart the PC. If it still doesn't open, run the installer again (section 2). It keeps the settings. |
+| Status page doesn't open | Double-click the **Softwari Print Agent** shortcut: it starts the agent and opens the page. If the agent was closed in Task Manager or crashed, it also comes back by itself within about a minute. If it still doesn't open, run the installer again (section 2). It keeps the settings. |
 
 ## 7. Uninstall
 

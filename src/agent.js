@@ -47,6 +47,42 @@ function requestRepair(log) {
   else log.error('could not start the automatic repair. Download and run the installer again: https://github.com/MohamedMagdy90/print-agent/releases/latest/download/SoftwariPrintAgentSetup.zip');
 }
 
+/**
+ * First start of a new version (after an automatic update or an install): ask the SYSTEM updater
+ * for one check soon, so this version's housekeeping runs now instead of within 6 hours - e.g. the
+ * auto-start task of PCs installed by an older version gets its every-minute check. Asked again
+ * once if it did not run (the updater that installed this version may still have been finishing).
+ */
+function checkSoonAfterNewVersion(log) {
+  if (!IS_WIN || !isSea() || VERSION.includes('-')) return;
+  const marker = path.join(DATA_DIR, 'started-version.txt');
+  try {
+    if (fs.readFileSync(marker, 'utf8').trim() === VERSION) return;
+  } catch (e) {
+    /* first start ever */
+  }
+  try {
+    fs.writeFileSync(marker, VERSION);
+  } catch (e) {
+    return; // settings folder not writable: the 6-hourly check still does it
+  }
+  const lastCheckAt = () => {
+    try {
+      return Number(JSON.parse(fs.readFileSync(path.join(path.dirname(process.execPath), 'update-state.json'), 'utf8')).lastCheckAt) || 0;
+    } catch (e) {
+      return 0;
+    }
+  };
+  const kick = (retry) => {
+    const at = Date.now();
+    const r = spawnSync('schtasks.exe', ['/Run', '/TN', UPDATER_TASK], { windowsHide: true, encoding: 'utf8', timeout: 15000 });
+    log.info(`first start of ${VERSION}: updater check ${r.status === 0 ? 'requested' : 'could not be requested'}`);
+    // a busy updater task ignores the start: ask once more if it did not run
+    if (retry) setTimeout(() => lastCheckAt() < at && kick(false), 3 * 60 * 1000).unref();
+  };
+  setTimeout(() => kick(true), 90 * 1000).unref();
+}
+
 /** What the SYSTEM updater last did (written next to the program, readable by everyone). */
 function updateStatus() {
   if (VERSION.includes('-')) return { enabled: false, installed: isSea(), channel: 'manual' };
@@ -90,6 +126,7 @@ function run() {
   const startedAt = Date.now();
   const cfg = config.load(log);
   log.info(`${PRODUCT} ${VERSION} starting (pid ${process.pid}, data ${DATA_DIR})`);
+  checkSoonAfterNewVersion(log);
 
   process.on('uncaughtException', (error) => {
     log.error('FATAL uncaught exception, restarting:', error);
