@@ -48,39 +48,47 @@ function requestRepair(log) {
 }
 
 /**
- * First start of a new version (after an automatic update or an install): ask the SYSTEM updater
- * for one check soon, so this version's housekeeping runs now instead of within 6 hours - e.g. the
- * auto-start task of PCs installed by an older version gets its every-minute check. Asked again
- * once if it did not run (the updater that installed this version may still have been finishing).
+ * A new version (automatic update or install) asks the SYSTEM updater to run once soon, so this
+ * version's setup work happens now instead of within 6 hours - e.g. PCs installed by 2.2.x get the
+ * auto-start task that re-checks every minute (an agent closed in Task Manager stayed down until the
+ * next sign-in). Done when the updater has recorded this version (update-state.json
+ * housekeepingVersion); asked again after an agent restart and up to 6 times per run, at most every
+ * 2 minutes. Not stored as done before the updater really ran (a restart right after an update lost
+ * the request in 2.3.1 testing).
  */
-function checkSoonAfterNewVersion(log) {
+function requestHousekeeping(log) {
   if (!IS_WIN || !isSea() || VERSION.includes('-')) return;
-  const marker = path.join(DATA_DIR, 'started-version.txt');
-  try {
-    if (fs.readFileSync(marker, 'utf8').trim() === VERSION) return;
-  } catch (e) {
-    /* first start ever */
-  }
-  try {
-    fs.writeFileSync(marker, VERSION);
-  } catch (e) {
-    return; // settings folder not writable: the 6-hourly check still does it
-  }
-  const lastCheckAt = () => {
+  const stateFile = path.join(path.dirname(process.execPath), 'update-state.json');
+  const marker = path.join(DATA_DIR, 'housekeeping-requested.txt');
+  const done = () => {
     try {
-      return Number(JSON.parse(fs.readFileSync(path.join(path.dirname(process.execPath), 'update-state.json'), 'utf8')).lastCheckAt) || 0;
+      return JSON.parse(fs.readFileSync(stateFile, 'utf8')).housekeepingVersion === VERSION;
     } catch (e) {
-      return 0;
+      return false;
     }
   };
-  const kick = (retry) => {
-    const at = Date.now();
-    const r = spawnSync('schtasks.exe', ['/Run', '/TN', UPDATER_TASK], { windowsHide: true, encoding: 'utf8', timeout: 15000 });
-    log.info(`first start of ${VERSION}: updater check ${r.status === 0 ? 'requested' : 'could not be requested'}`);
-    // a busy updater task ignores the start: ask once more if it did not run
-    if (retry) setTimeout(() => lastCheckAt() < at && kick(false), 3 * 60 * 1000).unref();
+  let tries = 0;
+  const attempt = () => {
+    if (done()) return;
+    let last = 0;
+    try {
+      last = Number(fs.readFileSync(marker, 'utf8')) || 0;
+    } catch (e) {
+      /* never asked */
+    }
+    if (Date.now() - last >= 2 * 60 * 1000) {
+      try {
+        fs.writeFileSync(marker, String(Date.now()));
+      } catch (e) {
+        /* best effort */
+      }
+      const r = spawnSync('schtasks.exe', ['/Run', '/TN', UPDATER_TASK], { windowsHide: true, encoding: 'utf8', timeout: 15000 });
+      log.info(`${VERSION}: asked the updater to finish setting up this version (${r.status === 0 ? 'started' : 'could not start it'})`);
+    }
+    tries += 1;
+    if (tries < 6) setTimeout(attempt, 3 * 60 * 1000).unref();
   };
-  setTimeout(() => kick(true), 90 * 1000).unref();
+  setTimeout(attempt, 30 * 1000).unref();
 }
 
 /** What the SYSTEM updater last did (written next to the program, readable by everyone). */
@@ -126,7 +134,7 @@ function run() {
   const startedAt = Date.now();
   const cfg = config.load(log);
   log.info(`${PRODUCT} ${VERSION} starting (pid ${process.pid}, data ${DATA_DIR})`);
-  checkSoonAfterNewVersion(log);
+  requestHousekeeping(log);
 
   process.on('uncaughtException', (error) => {
     log.error('FATAL uncaught exception, restarting:', error);

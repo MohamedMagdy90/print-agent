@@ -248,16 +248,29 @@ function syncAppsEntry(version) {
 }
 
 /**
- * PCs installed by an older version keep that version's auto-start task (no every-minute check
- * before the next sign-in, so an agent closed in Task Manager stayed down) and its web-link
- * shortcuts. Bring both up to date on every check; the agent asks for a check right after updating.
+ * Setup work of the version that runs now, on every updater run - also when automatic updates are
+ * turned off. PCs installed by an older version keep that version's auto-start task (no
+ * every-minute check before the next sign-in, so an agent closed in Task Manager stayed down) and
+ * its web-link shortcuts: both are brought up to date. Recorded as housekeepingVersion, which the
+ * agent waits for after an update (it asks for this run instead of waiting up to 6 hours).
  */
-function ensureAutostart(dir) {
+function housekeeping() {
   if (!IS_WIN || !isSea()) return;
+  const dir = installDir();
+  if (!dir) return;
   try {
     require('./win/autostart').ensure(dir, log);
   } catch (error) {
     log.warn('could not check the auto-start task:', error.message);
+  }
+  try {
+    const state = loadState(dir);
+    if (state.housekeepingVersion !== VERSION) {
+      state.housekeepingVersion = VERSION;
+      saveState(dir, state);
+    }
+  } catch (error) {
+    log.warn('could not record the setup check:', error.message);
   }
 }
 
@@ -388,7 +401,6 @@ async function check() {
   appdirs.tidy(dir); // damaged folders left by older versions (never the active one)
   removeFailedCopies(dir, state); // also heals PCs rolled back by older updaters
   syncAppsEntry(installedVersion(dir));
-  ensureAutostart(dir);
 
   const url = argValue('manifest-url', '') || DEFAULT_MANIFEST;
   const [manifestBytes, sigBytes] = await Promise.all([
@@ -432,6 +444,7 @@ async function check() {
 
 function run() {
   log = createLogger('updater', { echo: Boolean(process.stdout && process.stdout.isTTY) });
+  housekeeping();
 
   if (VERSION.includes('-')) {
     log.info('manual-release channel: automatic stable-channel updates are disabled for this version');
